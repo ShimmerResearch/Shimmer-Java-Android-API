@@ -285,7 +285,9 @@ public class ShimmerVerObject implements Serializable {
 					|| UtilShimmer.compareVersions(mHardwareVersion,mFirmwareIdentifier,mFirmwareVersionMajor,mFirmwareVersionMinor,mFirmwareVersionInternal,HW_ID.SHIMMER_3,FW_ID.LOGANDSTREAM,0,5,4)
 					|| UtilShimmer.compareVersions(mHardwareVersion,mFirmwareIdentifier,mFirmwareVersionMajor,mFirmwareVersionMinor,mFirmwareVersionInternal,HW_ID.SHIMMER_3,FW_ID.SDLOG,0,11,5)
 					|| mHardwareVersion==HW_ID.SHIMMER_GQ_802154_NR 
-					|| mHardwareVersion==HW_ID.SHIMMER_GQ_802154_LR){
+					|| mHardwareVersion==HW_ID.SHIMMER_GQ_802154_LR
+					// A NeuroLynQ node logs a GQ's file, whose records carry 3-byte timestamps
+					|| isVerisenseNeuroLynQ()){
 				mFirmwareVersionCode = 6;
 			}
 			else if(UtilShimmer.compareVersions(mHardwareVersion,mFirmwareIdentifier,mFirmwareVersionMajor,mFirmwareVersionMinor,mFirmwareVersionInternal,HW_ID.SHIMMER_3,FW_ID.BTSTREAM,0,5,0)
