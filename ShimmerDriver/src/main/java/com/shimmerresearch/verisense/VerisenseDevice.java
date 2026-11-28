@@ -634,12 +634,44 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		return hardwareVersion;
 	}
 
+	/**
+	 * The derived-sensor bits that the last
+	 * {@link #updateDerivedSensorsFromEnabledSensors()} produced, so that the
+	 * next update can tell them apart from bits a consumer set (DEV-959).
+	 */
+	private long mDerivedSensorsFromEnabledSensors = 0;
+
+	/**
+	 * Re-derives the derived-sensor bits that come from the enabled sensors and
+	 * keeps every other bit in {@code mDerivedSensors}. Before DEV-959 the
+	 * whole field was replaced, so a bit a consumer set (for example one passed
+	 * through {@link #configBytesParse(byte[], COMMUNICATION_TYPE)}) was lost on
+	 * the next enabled-sensors update.
+	 * <p>
+	 * A bit counts as derived from the enabled sensors if the previous update
+	 * produced it, and the gyro on-the-fly calibration bit always does, so it is
+	 * set while the gyro is enabled and cleared while it is not.
+	 */
 	@Override
 	public void algorithmMapUpdateFromEnabledSensorsVars() {
+		long derivedFromEnabledSensors = mDerivedSensorsFromEnabledSensors
+				| GyroOnTheFlyCalModuleVerisense.algoGyroOnTheFlyCalVerisense.mDerivedSensorBitmapID;
+		long setByConsumer = mDerivedSensors & ~derivedFromEnabledSensors;
+
 		updateDerivedSensorsFromEnabledSensors();
+		mDerivedSensorsFromEnabledSensors = mDerivedSensors;
+		mDerivedSensors |= setByConsumer;
+
 		super.algorithmMapUpdateFromEnabledSensorsVars();
 	}
 	
+	/**
+	 * Sets {@code mDerivedSensors} to the bits the enabled sensors imply,
+	 * starting from zero. A subclass that derives more bits from the enabled
+	 * sensors calls this first and then ORs its own in (ASM_PC's
+	 * VerisenseDeviceAdvanced does). {@link #algorithmMapUpdateFromEnabledSensorsVars()}
+	 * puts back the bits a consumer set afterwards.
+	 */
 	public void updateDerivedSensorsFromEnabledSensors() {
 		mDerivedSensors = 0;
 		if(isSensorEnabled(Configuration.Verisense.SENSOR_ID.LSM6DS3_GYRO)) {
