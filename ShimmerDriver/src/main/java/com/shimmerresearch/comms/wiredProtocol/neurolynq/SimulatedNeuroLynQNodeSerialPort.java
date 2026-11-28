@@ -106,12 +106,18 @@ public class SimulatedNeuroLynQNodeSerialPort extends AbstractSerialPortHal {
 	public volatile boolean answerBeforeTheWriteReturns = false;
 	/** A pause after each page of a burst, as a node takes to read the next from NAND; 0 none */
 	public volatile int pageDelayMs = 0;
+	/** One longer pause, after the page with this index counted across every burst, as a
+	 * node held up elsewhere; -1 none */
+	public volatile int pauseAfterPage = -1;
+	/** How long {@link #pauseAfterPage}'s pause lasts */
+	public volatile int pauseMs = 0;
 	/** Each END sent, by its status (END_STATUS), in order */
 	public final List<Integer> endStatuses = Collections.synchronizedList(new ArrayList<Integer>());
 	/** Requests seen, in order: the first argument byte of each READ's offset is in the log */
 	public final List<String> requests = new ArrayList<String>();
 
 	private int mFramesSent = 0;
+	private int mPagesSent = 0;
 	private int mBursts = 0;
 	/** Requests sent and not yet taken up by the device's thread: one ends a burst in progress */
 	private final AtomicInteger mQueued = new AtomicInteger();
@@ -512,9 +518,10 @@ public class SimulatedNeuroLynQNodeSerialPort extends AbstractSerialPortHal {
 				}
 			}
 			emit(held, page.toByteArray());
-			if (pageDelayMs > 0) {
+			int delayMs = (mPagesSent++ == pauseAfterPage) ? Math.max(pageDelayMs, pauseMs) : pageDelayMs;
+			if (delayMs > 0) {
 				try {
-					Thread.sleep(pageDelayMs);
+					Thread.sleep(delayMs);
 				} catch (InterruptedException e) {
 					Thread.currentThread().interrupt();
 					return;

@@ -838,6 +838,11 @@ public abstract class AbstractCommsProtocolWired extends BasicProcessWithCallBac
 				&& (uRPO.mUartPropertyByte == mBurstDataProperty || uRPO.mUartPropertyByte == mBurstEndProperty);
 	}
 
+	/** Says whether an end frame closes the burst a READ asked for (see readBurst()) */
+	public interface BurstEnd {
+		boolean isEndOfThisBurst(UartRxPacketObject endFrame);
+	}
+
 	/** What a READ burst brought: its packets in order, the end frame last if it came */
 	public static final class ReadBurst {
 		public final List<UartRxPacketObject> packets;
@@ -855,14 +860,17 @@ public abstract class AbstractCommsProtocolWired extends BasicProcessWithCallBac
 
 	/**
 	 * Send a READ and collect the burst that answers it: every data frame with the
-	 * request's component and property, until the one with {@code endProperty}, nothing
-	 * for {@code stallMs}, or {@code totalMs} gone (DEV-1061, a NeuroLynQ node's storage).
+	 * request's component and property, until an end frame ({@code endProperty}) that
+	 * {@code isEnd} says is this READ's, nothing for {@code stallMs}, or {@code totalMs}
+	 * gone (DEV-1061, a NeuroLynQ node's storage). An end frame that isn't this READ's -
+	 * the node closing a burst the host stopped waiting for, which it does before it
+	 * answers the next request - is kept with the packets but doesn't end the burst.
 	 * The frames go to a queue as the reader parses them, not to the list other requests
 	 * poll every 100 ms, so a burst is read as fast as it arrives. A frame whose CRC fails
 	 * is counted and lost; a NACK throws, as it does for any request.
 	 */
 	public ReadBurst readBurst(UartComponentPropertyDetails request, byte[] payload, byte endProperty,
-			long stallMs, long totalMs, int errorCode) throws DockException {
+			BurstEnd isEnd, long stallMs, long totalMs, int errorCode) throws DockException {
 		if(!mLeavePortOpen) openSafely();
 		LinkedBlockingQueue<Object> queue = new LinkedBlockingQueue<Object>();
 		List<UartRxPacketObject> packets = new ArrayList<UartRxPacketObject>();
@@ -897,7 +905,7 @@ public abstract class AbstractCommsProtocolWired extends BasicProcessWithCallBac
 				}
 				UartRxPacketObject uRPO = (UartRxPacketObject) next;
 				packets.add(uRPO);
-				if(uRPO.mUartPropertyByte == endProperty) {
+				if(uRPO.mUartPropertyByte == endProperty && isEnd.isEndOfThisBurst(uRPO)) {
 					ended = true;
 					break;
 				}

@@ -227,6 +227,57 @@ public class API_00018_NeuroLynQStorageProtocolTest {
 		assertEquals(Arrays.asList(NeuroLynQStorageCodec.END_STATUS.ABORTED), mNode.endStatuses);
 	}
 
+	/**
+	 * A pause longer than the stall limit, once, partway through a window: the host asks for
+	 * the rest, and the node ends the burst it gave up on with END ABORTED before it answers.
+	 * That END is not this READ's answer. Taken as one, it ended every later window before its
+	 * frames came, and the file failed with nothing read past the pause.
+	 */
+	@Test
+	public void aWindowAfterAStallIsNotEndedByTheStalledOnesEnd() throws Exception {
+		// A page every 20 ms, as a node reads them from NAND, and once a 400 ms wait
+		mNode.pageDelayMs = 20;
+		mNode.pauseAfterPage = 2;
+		mNode.pauseMs = 400;
+		assertArrayEquals(FILE_C, mStorage.readFile(6, 0, FILE_C.length, null));
+		assertTrue("the node ended the stalled burst", mNode.endStatuses.contains(NeuroLynQStorageCodec.END_STATUS.ABORTED));
+	}
+
+	/**
+	 * A link too slow for a window's time budget: the host gives up on each window at its
+	 * budget and asks for the rest. Every window after the first is still read.
+	 */
+	@Test
+	public void aLinkSlowerThanTheBudgetStillReadsTheFile() throws Exception {
+		mStorage.setReadStallMs(1000);
+		// 25 pages at 300 ms each is 7.5 s, past the 6 s a 100,000-byte window is given
+		mNode.pageDelayMs = 300;
+		assertArrayEquals(FILE_C, mStorage.readFile(6, 0, FILE_C.length, null));
+		assertTrue("the first window ran out of time", readCount() > 1);
+	}
+
+	/** An END that answers nothing this host is waiting for does not end a window: an
+	 * earlier READ's, or this READ's own once the node has aborted it */
+	@Test
+	public void onlyThisReadsOwnEndClosesItsWindow() {
+		NeuroLynQStorageCodec.ReadEnd end = new NeuroLynQStorageCodec.ReadEnd();
+		end.handle = 6;
+		end.file = 0;
+		end.reqOffset = 4080;
+		end.status = NeuroLynQStorageCodec.END_STATUS.OK;
+		assertTrue(NeuroLynQStorageProtocol.isEndOf(end, 6, 0, 4080));
+		end.status = NeuroLynQStorageCodec.END_STATUS.EOF;
+		assertTrue(NeuroLynQStorageProtocol.isEndOf(end, 6, 0, 4080));
+		end.status = NeuroLynQStorageCodec.END_STATUS.NAND_ERR;
+		assertTrue(NeuroLynQStorageProtocol.isEndOf(end, 6, 0, 4080));
+		end.status = NeuroLynQStorageCodec.END_STATUS.ABORTED;
+		assertFalse("aborted", NeuroLynQStorageProtocol.isEndOf(end, 6, 0, 4080));
+		end.status = NeuroLynQStorageCodec.END_STATUS.OK;
+		assertFalse("another offset", NeuroLynQStorageProtocol.isEndOf(end, 6, 0, 0));
+		assertFalse("another file", NeuroLynQStorageProtocol.isEndOf(end, 6, 1, 4080));
+		assertFalse("another session", NeuroLynQStorageProtocol.isEndOf(end, 5, 0, 4080));
+	}
+
 	/** Cancelled before it starts, a read sends nothing */
 	@Test
 	public void aReadCancelledFirstSendsNothing() throws Exception {

@@ -89,11 +89,12 @@ public class NeuroLynQStorageProtocol {
 	}
 
 	/**
-	 * Stop {@link #readFile readFile()} before its next window, which is under two seconds
-	 * away at the link's rate: it throws {@link ReadCancelledException}. A window is never
-	 * cut short, so the burst it asked for is over before anything else is sent, and the
-	 * link is left as a finished read leaves it. An instance stays cancelled; read again
-	 * with a new one.
+	 * Stop {@link #readFile readFile()} before its next window: it throws
+	 * {@link ReadCancelledException}. A window is never cut short, so the wait is one
+	 * window at most - about two seconds at 262 kB/s, and never more than the window's
+	 * time budget (burstBudgetMs()). A burst the node is still sending when the next
+	 * request goes is ended by the node, with END ABORTED. An instance stays cancelled;
+	 * read again with a new one.
 	 */
 	public void cancel() {
 		mCancelled = true;
@@ -170,14 +171,15 @@ public class NeuroLynQStorageProtocol {
 
 		ReadBurst burst = mWired.readBurst(UART_COMPONENT_AND_PROPERTY.STORAGE.READ,
 				NeuroLynQStorageCodec.readArgs(handle, file, offset, length),
-				UART_COMPONENT_AND_PROPERTY.STORAGE.END.mPropertyByte, mReadStallMs, burstBudgetMs(length),
-				ErrorCodesWiredProtocol.SHIMMERUART_CMD_ERR_STORAGE_READ);
+				UART_COMPONENT_AND_PROPERTY.STORAGE.END.mPropertyByte,
+				endFrame -> isEndOf(NeuroLynQStorageCodec.parseReadEnd(endFrame.getPayload()), handle, file, offset),
+				mReadStallMs, burstBudgetMs(length), ErrorCodesWiredProtocol.SHIMMERUART_CMD_ERR_STORAGE_READ);
 		w.badFrames = burst.crcErrors;
 		for (UartRxPacketObject p : burst.packets) {
 			if (p.mUartPropertyByte == UART_COMPONENT_AND_PROPERTY.STORAGE.END.mPropertyByte) {
 				ReadEnd end = NeuroLynQStorageCodec.parseReadEnd(p.getPayload());
-				// An earlier READ's, one this host stopped waiting for
-				if (end.handle != handle || end.file != file || end.reqOffset != offset) {
+				// A READ this host stopped waiting for, which may have asked for this offset too
+				if (!isEndOf(end, handle, file, offset)) {
 					continue;
 				}
 				w.end = end;
@@ -268,6 +270,19 @@ public class NeuroLynQStorageProtocol {
 	public void format(int mode) throws DockException {
 		mWired.processShimmerSetCommand(UART_COMPONENT_AND_PROPERTY.STORAGE.FORMAT,
 				NeuroLynQStorageCodec.formatArgs(mode), ErrorCodesWiredProtocol.SHIMMERUART_CMD_ERR_STORAGE_FORMAT_SET);
+	}
+
+	/**
+	 * The END that closes a READ of {@code handle}/{@code file} from {@code offset}. One
+	 * with status ABORTED never does: the node sends it for a burst it ended because another
+	 * request came, so it closes a READ this host had already stopped waiting for. When
+	 * that READ asked for the same offset - the one asked again after a stall - only its
+	 * status tells it apart. Taken as the answer, it ended the new window before any of its
+	 * frames came, and so on for every window after, until the file failed.
+	 */
+	static boolean isEndOf(ReadEnd end, int handle, int file, long offset) {
+		return end.handle == handle && end.file == file && end.reqOffset == offset
+				&& end.status != END_STATUS.ABORTED;
 	}
 
 	/** Long enough for {@code bytes} at 100 kB/s, under a third of the link's rate, and 5 s besides */
