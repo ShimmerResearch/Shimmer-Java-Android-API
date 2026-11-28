@@ -105,6 +105,8 @@ public class ConfigByteLayoutShimmer3 extends ConfigByteLayout implements Serial
 	public int idxMacAddress =                     	128+96; // 6bytes
 	public int idxSDConfigDelayFlag =            	128+102;
 	public int idxBtFactoryReset =            		0;
+	/** Button mode, log triggers and TTL input (DEV-971), see {@link ButtonLogMode}. 0 where the firmware cannot have it. */
+	public int idxButtonLogMode =            		0;
 
 	public int idxNode0 =                           128+128+0;
 
@@ -167,6 +169,18 @@ public class ConfigByteLayoutShimmer3 extends ConfigByteLayout implements Serial
 	//Config Byte5
 	public int maskLIS2MDLMagRateMSB = 					0x07;
 	public int bitShiftLIS2MDLMagRateMSB =				3;
+
+	//Config Byte 233, Shimmer3R only (0 where there is none): the microphone.
+	//Bits 0-1 are the audio mode and bits 2-3 the gain preset (DEV-99), kept as
+	//read on a configuration write. Bit 4 turns on the sound level channel,
+	//0x38 (DEV-1413). The firmware clears bits 5-6, and reads the whole byte
+	//as 0 when bit 7 is set, as it is in erased flash (0xFF).
+	public int idxAudioConfig =							0;
+	public int maskAudioModeAndGain =					0x0F;
+	public int maskAudioMode =							0x03;
+	public int bitShiftSoundLevel =						4;
+	public int maskSoundLevel =							0x01;
+	public int maskAudioConfigInvalid =					0x80;
 
 	// Derived Channels - used by SW not FW
 	public int maskDerivedChannelsByte =				0xFF;
@@ -395,11 +409,25 @@ public class ConfigByteLayoutShimmer3 extends ConfigByteLayout implements Serial
 			maskShowErrorLedsSd = 0x01;
 		}
 		
+		// Any Shimmer3R firmware: older builds store the byte untouched, so
+		// writing back what was read is safe on them too
+		if(mShimmerVerObject.mHardwareVersion == HW_ID.SHIMMER_3R) {
+			idxAudioConfig =						128+105;
+		}
+
 		if(mShimmerVerObject.mHardwareVersion == HW_ID.SHIMMER_3R 
 				|| compareVersions(FW_ID.LOGANDSTREAM,0,8,1)) {
 			idxBtFactoryReset =            		128+103;
 		}
 		
+		// The event channel's builds report the release before them, so only
+		// the earliest firmware that can carry it is known from the version.
+		// Whether it is really there is the SET_FEATURE probe's answer
+		// (ShimmerBluetooth.readEventChannelSupport()) or a valid byte read back.
+		if(mShimmerVerObject.isSupportedSetFeature()) {
+			idxButtonLogMode =            		ButtonLogMode.CONFIG_BYTE_INDEX;
+		}
+
 //		if(mShimmerVerObject.isVerCompatibleWithAnyOf(Configuration.Shimmer3.configOptionLowPowerAutoStop.mListOfCompatibleVersionInfo)) {
 //			maskLowBattStop = 0;
 //			bitShiftLowBattStop = 0;
@@ -537,9 +565,15 @@ public class ConfigByteLayoutShimmer3 extends ConfigByteLayout implements Serial
 		mapOfByteDescriptions.put(idxMaxExpLengthLsb, "idxMaxExpLengthLsb");
 		mapOfByteDescriptions.put(idxMacAddress, "idxMacAddress");
 		mapOfByteDescriptions.put(idxSDConfigDelayFlag, "idxSDConfigDelayFlag");
+		if(idxAudioConfig>0){
+			mapOfByteDescriptions.put(idxAudioConfig, "idxAudioConfig");
+		}
 		
 		if(idxBtFactoryReset>0){
 			mapOfByteDescriptions.put(idxBtFactoryReset, "idxBtFactoryReset");
+		}
+		if(idxButtonLogMode>0){
+			mapOfByteDescriptions.put(idxButtonLogMode, "idxButtonLogMode");
 		}
 		
 		mapOfByteDescriptions.put(idxNode0, "Node0");

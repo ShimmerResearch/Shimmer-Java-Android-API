@@ -72,6 +72,7 @@ public abstract class AbstractSensor implements Serializable{
 		MLX90632("MLX90632"),
 		BMP390("BMP390"),
 		BMP581("BMP581"),
+		SOUND_LEVEL("Sound Level"),
 		PPG_NEUROLYNQ("NeuroLynQ PPG");
 		
 	    private final String text;

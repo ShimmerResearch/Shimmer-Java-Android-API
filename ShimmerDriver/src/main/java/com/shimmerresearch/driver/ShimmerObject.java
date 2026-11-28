@@ -36,6 +36,7 @@ import com.shimmerresearch.driver.calibration.CalibDetailsKinematic;
 import com.shimmerresearch.driver.calibration.UtilCalibration;
 import com.shimmerresearch.driver.calibration.CalibDetails.CALIB_READ_SOURCE;
 import com.shimmerresearch.driver.shimmer2r3.BluetoothModuleVersionDetails;
+import com.shimmerresearch.driver.shimmer2r3.ButtonLogMode;
 import com.shimmerresearch.driver.shimmer2r3.ConfigByteLayoutShimmer3;
 import com.shimmerresearch.driver.shimmerGq.ConfigByteLayoutShimmerGq802154;
 import com.shimmerresearch.driverUtilities.ChannelDetails;
@@ -45,6 +46,7 @@ import com.shimmerresearch.driverUtilities.ExpansionBoardDetails;
 import com.shimmerresearch.driverUtilities.SensorDetailsRef;
 import com.shimmerresearch.driverUtilities.SensorGroupingDetails;
 import com.shimmerresearch.driverUtilities.SensorDetails;
+import com.shimmerresearch.driverUtilities.SdTimestampAnchor;
 import com.shimmerresearch.driverUtilities.ShimmerSDCardDetails;
 import com.shimmerresearch.driverUtilities.ShimmerVerDetails;
 import com.shimmerresearch.driverUtilities.ShimmerVerObject;
@@ -78,6 +80,7 @@ import com.shimmerresearch.sensors.bmpX80.SensorBMP280;
 import com.shimmerresearch.sensors.bmpX80.SensorBMP390;
 import com.shimmerresearch.sensors.bmpX80.SensorBMP581;
 import com.shimmerresearch.sensors.bmpX80.SensorBMPX80;
+import com.shimmerresearch.sensors.bmpX80.SdHeaderPressureSensorId;
 import com.shimmerresearch.sensors.kionix.SensorKionixAccel;
 import com.shimmerresearch.sensors.kionix.SensorKionixKXRB52042;
 import com.shimmerresearch.sensors.kionix.SensorKionixKXTC92050;
@@ -94,6 +97,7 @@ import com.shimmerresearch.sensors.mpu9x50.SensorMPU9X50;
 import com.shimmerresearch.sensors.shimmer2.SensorMMA736x;
 import com.shimmerresearch.sensors.shimmer2.SensorShimmer2Gyro;
 import com.shimmerresearch.sensors.shimmer2.SensorShimmer2Mag;
+import com.shimmerresearch.sensors.soundlevel.SensorSoundLevel;
 import com.shimmerresearch.algorithms.orientation.GradDes3DOrientation;
 import com.shimmerresearch.algorithms.orientation.GradDes3DOrientation9DoF;
 import com.shimmerresearch.algorithms.orientation.Orientation3DObject;
@@ -463,6 +467,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	public static final byte GET_RWC_COMMAND                        = (byte) 0x91;
 	
 	public static final byte ROUTINE_COMMUNICATION					= (byte) 0xE0;
+	public static final byte NACK_COMMAND_PROCESSED           		= (byte) 0xFE;
 	public static final byte ACK_COMMAND_PROCESSED            		= (byte) 0xFF;
 	
 	public static final byte START_LOGGING_ONLY_COMMAND				= (byte) 0x92;
@@ -478,7 +483,17 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 	public static final byte GET_PRESSURE_CALIBRATION_COEFFICIENTS_COMMAND  = (byte) 0xA7;//BMP390
 	public static final byte PRESSURE_CALIBRATION_COEFFICIENTS_RESPONSE    = (byte) 0xA6;//BMP390
-	
+
+	/** The sensor ID byte in a PRESSURE_CALIBRATION_COEFFICIENTS_RESPONSE, which
+	 * is laid out as [0xA6][len = 1+n][sensorId][n coefficient bytes]
+	 * (log-and-stream-common Comms/shimmer_bt_uart.c). */
+	public static final class PRESSURE_SENSOR_ID {
+		public static final int BMP180 = 0;
+		public static final int BMP280 = 1;
+		public static final int BMP390 = 2;
+		public static final int BMP581 = 3;
+	}
+
 	public static final byte SET_PRESSURE_OVERSAMPLING_RATIO_COMMAND 	= (byte) 0x52;
 	public static final byte PRESSURE_OVERSAMPLING_RATIO_RESPONSE 		= (byte) 0x53;
 	public static final byte GET_PRESSURE_OVERSAMPLING_RATIO_COMMAND 	= (byte) 0x54;
@@ -496,6 +511,15 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	public static final byte SET_TEST								= (byte) 0xA8;
 	
 	public static final byte SET_FEATURE							= (byte) 0xB7;
+	/** Event channel status (DEV-971): [0xB9] answered by [ACK][0xBA][status x 9] */
+	public static final byte GET_EVENT_CHANNEL_STATUS_COMMAND		= (byte) 0xB9;
+	public static final byte EVENT_CHANNEL_STATUS_RESPONSE			= (byte) 0xBA;
+	/** An event channel record, [0x8A][0xBB][len][record][CRC-16], sent only to a host that opted in (DEV-971) */
+	public static final byte EVENT_RECORD_RESPONSE					= (byte) 0xBB;
+
+	/** Shimmer3R audio (DEV-99): firmware without audio leaves it unanswered */
+	public static final byte GET_AUDIO_STATUS_COMMAND				= (byte) 0xBC;
+	public static final byte AUDIO_STATUS_RESPONSE					= (byte) 0xBD;
 	
 	public static final int MAX_NUMBER_OF_SIGNALS = 77;//50; //used to be 11 but now 13 because of the SR30 + 8 for 3d orientation
 	public static final int MAX_INQUIRY_PACKET_SIZE = 47;
@@ -567,6 +591,16 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	private boolean isOverrideShowErrorLedsSd = false;
 	private int mShowErrorLedsSd = 0;
 	private boolean mLowBattAutoStop = false;
+	private int mAudioMode = Configuration.Shimmer3.AUDIO_MODE_OFF;
+	/** Only internal apps may switch raw audio on; any other app writes it off. */
+	private static boolean sIsRawAudioAllowed = false;
+
+	/** Configuration byte 232 as read from the Shimmer or set by the host (DEV-971), see {@link ButtonLogMode} */
+	private int mButtonLogMode = 0;
+	/** Whether mButtonLogMode is the Shimmer's own: read from it, or set by the host */
+	private boolean mIsButtonLogModeKnown = false;
+	/** The Shimmer's answer to the event channel probe (SET_FEATURE): null until it has answered */
+	private Boolean mIsEventChannelSupported = null;
 
 	protected int mTrialId = 0;
 	protected int mTrialNumberOfShimmers = 0;
@@ -658,13 +692,13 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 	protected boolean mFirstTime = true;
 	
-	/** This variable was originally implemented because the
-	 * initial time in the SD header (i.e., the time when the header
-	 * was created) wasn't equal to the first timestamp in the
-	 * subsequent data packets (i.e., the lower 3 bytes of the
-	 * initial timestamp). This problem has since been addressed in
-	 * firmware whereby the header is updated with the timestamp
-	 * from the first packet. Therefore this variable is redundant. */
+	/** Subtracted, with the header's initial timestamp added, from each
+	 * unwrapped SD timestamp so that the file's records land on their own
+	 * counter time. It is not redundant: the SD header holds the RTC at the
+	 * time the file was created, not the first packet's timestamp - the
+	 * firmware captures the latter but never writes it back - so it is set by
+	 * {@link SdTimestampAnchor#firstTsOffsetFromInitialTsTicks} from the
+	 * header's low bits and the first packet's raw timestamp (DEV-1095). */
 	protected double mFirstTsOffsetFromInitialTsTicks = 0;
 	public int OFFSET_LENGTH = 9;
 	//-------- Timestamp related end --------
@@ -685,7 +719,18 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	protected SensorMPU9X50 mSensorMpu9x50 = new SensorMPU9150(this);
 	// Shimmer3 - Pressure/Temperature 
 	public SensorBMPX80 mSensorBMPX80 = new SensorBMP180(this);
-  
+	/** The pressure sensor a Shimmer3R reported in-band in its
+	 * PRESSURE_CALIBRATION_COEFFICIENTS_RESPONSE (a {@link PRESSURE_SENSOR_ID}),
+	 * or null if it hasn't. When set it overrides the SR-number rule in
+	 * {@link #isSupportedBmp581()}. Cleared whenever the expansion board details
+	 * change, so each connection starts from the SR-number rule again. */
+	protected Integer mPressureSensorIdInBand = null;
+	/** The pressure sensor an SD log file's header records at offset 224, or
+	 * null if none has been applied. When present it overrides the SR-number
+	 * rule in {@link #isSupportedBmp581()} and {@link #isSupportedBmp280()}.
+	 * Cleared whenever the expansion board details change. */
+	protected SdHeaderPressureSensorId mPressureSensorIdSdHeader = null;
+
 	// Shimmer3r - Mag
 	private SensorLIS2MDL mSensorLIS2MDL = new SensorLIS2MDL(this);
 	// Shimmer3r - Alt Mag
@@ -1123,8 +1168,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 //					}	
 				}
 			}
-			if (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.ACCEL_ALT) > 0) 
-				|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.ACCEL_MPU) > 0)) {
+			// The Shimmer3R's ADXL371. A Shimmer3's sensor on these bits is decoded below (DEV-1451).
+			if (isShimmerGen3R() && (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.ACCEL_ALT) > 0)
+				|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.ACCEL_MPU) > 0))) {
 				int iAccelX=getSignalIndex(Shimmer3.ObjectClusterSensorName.ACCEL_HIGHG_X); //find index
 				int iAccelY=getSignalIndex(Shimmer3.ObjectClusterSensorName.ACCEL_HIGHG_Y); //find index
 				int iAccelZ=getSignalIndex(Shimmer3.ObjectClusterSensorName.ACCEL_HIGHG_Z); //find index
@@ -1165,8 +1211,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					accelerometer.z=altAccelCalibratedData[2];
 				}
 			}
-			if (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.MAG_ALT) > 0) 
-				|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.MAG_MPU) > 0)) {
+			// The Shimmer3R's LIS3MDL. A Shimmer3's sensor on these bits is decoded below (DEV-1451).
+			if (isShimmerGen3R() && (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.MAG_ALT) > 0)
+				|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.MAG_MPU) > 0))) {
 				int iMagX=getSignalIndex(Shimmer3.ObjectClusterSensorName.ALT_MAG_X);
 				int iMagY=getSignalIndex(Shimmer3.ObjectClusterSensorName.ALT_MAG_Y);
 				int iMagZ=getSignalIndex(Shimmer3.ObjectClusterSensorName.ALT_MAG_Z);
@@ -1203,7 +1250,26 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					calibratedDataUnits[iMagZ]=CHANNEL_UNITS.MAG_CAL_UNIT;
 				}
 			}
-			if (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.GYRO) > 0) 
+			if (getHardwareVersion()==HW_ID.SHIMMER_3) {
+				// DEV-1451: a Shimmer3's alternative accel (the MPU9x50/ICM-20948 accel) and alternative
+				// mag (its AK8975/AK8963/AK09916), wherever the channel list puts them, from Bluetooth
+				// or an SD file. Uncalibrated only: the driver holds no Shimmer3 calibration for them.
+				for (String signalName : new String[] {
+						Shimmer3.ObjectClusterSensorName.ACCEL_MPU_X,
+						Shimmer3.ObjectClusterSensorName.ACCEL_MPU_Y,
+						Shimmer3.ObjectClusterSensorName.ACCEL_MPU_Z,
+						Shimmer3.ObjectClusterSensorName.MAG_MPU_X,
+						Shimmer3.ObjectClusterSensorName.MAG_MPU_Y,
+						Shimmer3.ObjectClusterSensorName.MAG_MPU_Z}) {
+					int iSignal = getSignalIndex(signalName);
+					if (iSignal >= 0) {
+						objectCluster.addDataToMap(signalName, CHANNEL_TYPE.UNCAL.toString(), CHANNEL_UNITS.NO_UNITS, (double)newPacketInt[iSignal]);
+						uncalibratedData[iSignal] = (double)newPacketInt[iSignal];
+						uncalibratedDataUnits[iSignal] = CHANNEL_UNITS.NO_UNITS;
+					}
+				}
+			}
+			if (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.GYRO) > 0)
 					|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.GYRO) > 0)
 					) {
 				int iGyroX=getSignalIndex(Shimmer3.ObjectClusterSensorName.GYRO_X);
@@ -2035,7 +2101,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 				uncalibratedData[iUP]=(double)newPacketInt[iUP];
 				uncalibratedDataUnits[iUT]=CHANNEL_UNITS.NO_UNITS;
 				uncalibratedDataUnits[iUP]=CHANNEL_UNITS.NO_UNITS;
-				if (mEnableCalibration){
+				if (mEnableCalibration && isPressureSensorCalibratable()){
 					double[] bmp180caldata = mSensorBMPX80.calibratePressureSensorData(UP,UT);
 					objectCluster.addDataToMap(signalNameBmpX80Pressure,CHANNEL_TYPE.CAL.toString(),CHANNEL_UNITS.KPASCAL,bmp180caldata[0]/1000);
 					objectCluster.addDataToMap(signalNameBmpX80Temperature,CHANNEL_TYPE.CAL.toString(),CHANNEL_UNITS.DEGREES_CELSIUS,bmp180caldata[1]);
@@ -2043,6 +2109,12 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					calibratedData[iUP]=bmp180caldata[0]/1000;
 					calibratedDataUnits[iUT]=CHANNEL_UNITS.DEGREES_CELSIUS;
 					calibratedDataUnits[iUP]=CHANNEL_UNITS.KPASCAL;
+				} else if (mEnableCalibration){
+					// The SD header names a sensor this parser cannot calibrate, or
+					// none fitted. The multimap has no CAL entry, so it reads NaN;
+					// leaving the arrays at 0 would look like a real reading.
+					calibratedData[iUT]=Double.NaN;
+					calibratedData[iUP]=Double.NaN;
 				}
 			}
 
@@ -2141,7 +2213,8 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					if(currentGSRRange==3 && gsrAdcValueUnCal<SensorGSR.GSR_UNCAL_LIMIT_RANGE3) {
 						gsrAdcValueUnCal = SensorGSR.GSR_UNCAL_LIMIT_RANGE3;
 					}
-					gsrResistanceKOhms = SensorGSR.calibrateGsrDataToKOhmsUsingAmplifierEq(gsrAdcValueUnCal, currentGSRRange, MICROCONTROLLER_ADC_PROPERTIES.SHIMMER2R3_3V0, SensorGSR.SHIMMER3_GSR_REF_RESISTORS_KOHMS);
+					//An open circuit reads as open on ranges 0-2 too, where only the resistance changes (DEV-1070)
+					gsrResistanceKOhms = SensorGSR.calibrateGsrDataToKOhmsWithOpenCircuitLimit(gsrAdcValueUnCal, currentGSRRange, SensorGSR.GSR_UNCAL_LIMIT_RANGE3, MICROCONTROLLER_ADC_PROPERTIES.SHIMMER2R3_3V0, SensorGSR.SHIMMER3_GSR_REF_RESISTORS_KOHMS);
 					gsrResistanceKOhms = SensorGSR.nudgeGsrResistance(gsrResistanceKOhms, getGSRRange(), SensorGSR.SHIMMER3_GSR_RESISTANCE_MIN_MAX_KOHMS);
 					gsrConductanceUSiemens = (1.0/gsrResistanceKOhms)*1000;
 					
@@ -2370,6 +2443,23 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 //				uncalibratedDataUnits[sigIndex]=CHANNEL_UNITS.BEATS_PER_MINUTE;
 				calibratedData[sigIndex]=(double)newPacketInt[sigIndex];
 				calibratedDataUnits[sigIndex]=CHANNEL_UNITS.BEATS_PER_MINUTE;
+			}
+
+			// Sound level (DEV-1413, Shimmer3R). Enabled through configuration
+			// byte 233 bit 4 rather than a sensor bitmap bit, so it is decoded
+			// whenever the channel list carries it. 0x8000 (no level) is NaN.
+			int iSoundLevel = getSignalIndex(SensorSoundLevel.ObjectClusterSensorName.SOUND_LEVEL);
+			if (iSoundLevel!=-1){
+				double soundLevelRaw = (double)newPacketInt[iSoundLevel];
+				objectCluster.addDataToMap(SensorSoundLevel.ObjectClusterSensorName.SOUND_LEVEL,CHANNEL_TYPE.UNCAL.toString(),CHANNEL_UNITS.NO_UNITS,soundLevelRaw);
+				uncalibratedData[iSoundLevel]=soundLevelRaw;
+				uncalibratedDataUnits[iSoundLevel]=CHANNEL_UNITS.NO_UNITS;
+				if (mEnableCalibration){
+					double soundLevelDbA = SensorSoundLevel.calibrateSoundLevel(soundLevelRaw);
+					objectCluster.addDataToMap(SensorSoundLevel.ObjectClusterSensorName.SOUND_LEVEL,CHANNEL_TYPE.CAL.toString(),CHANNEL_UNITS.DECIBELS_A,soundLevelDbA);
+					calibratedData[iSoundLevel]=soundLevelDbA;
+					calibratedDataUnits[iSoundLevel]=CHANNEL_UNITS.DECIBELS_A;
+				}
 			}
 
 			//Additional Channels Offset
@@ -2845,17 +2935,19 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		objectCluster.addDataToMap(Shimmer3.ObjectClusterSensorName.SHIMMER_CLOCK,CHANNEL_TYPE.UNCAL.toString(),CHANNEL_UNITS.CLOCK_UNIT,shimmerTimestampTicks);
 		objectCluster.addDataToMap(Shimmer3.ObjectClusterSensorName.SHIMMER_CLOCK,CHANNEL_TYPE.CAL.toString(),CHANNEL_UNITS.CLOCK_UNIT,shimmerTimestampTicks);
 		if(mFirstTime && fwType==COMMUNICATION_TYPE.SD){
-			//this is to make sure the Raw starts from zero for SD data. See comment for mFirstTsOffsetFromInitialTsTicks. 
-			mFirstTsOffsetFromInitialTsTicks = shimmerTimestampTicks;
-			
-			//This is to circumvent a bug with old StroKare firmware. Resolved in firmware v1.0.1 
+			//This is to circumvent a bug with old StroKare firmware. Resolved in firmware v1.0.1
 			if(getFirmwareIdentifier()==FW_ID.STROKARE
 					&& !isThisVerCompatibleWith(FW_ID.STROKARE, 1, 0, 1)){
 				long initialTsTicksOriginal = getInitialTimeStampTicksSd();
 				long initialTsTicksNew = (long) ((initialTsTicksOriginal&0xFFFF000000L)+shimmerTimestampTicks);
 				setInitialTimeStampTicksSd(initialTsTicksNew);
 			}
-			
+
+			//Anchors the file on the first packet's own counter time rather than on
+			//the header's file-creation time. See comment for mFirstTsOffsetFromInitialTsTicks.
+			mFirstTsOffsetFromInitialTsTicks = SdTimestampAnchor.firstTsOffsetFromInitialTsTicks(
+					getInitialTimeStampTicksSd(), shimmerTimestampTicks, mTimeStampTicksMaxValue);
+
 			mFirstTime = false;
 		}
 
@@ -3440,11 +3532,26 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
 				}
+				// DEV-1451: on a Shimmer3 these are the MPU9x50/ICM-20948 accel (big-endian, from
+				// ACCEL_XOUT_H) and, at 0x17-0x19, its magnetometer (little-endian, from HXL), 6 bytes
+				// each. The names and types are the ones ShimmerSDLog gives them in a Shimmer3 SD file.
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ACCEL_MPU_X;
+					signalDataTypeArray[i+1] = "i16r";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
+				}
 			}
 			else if ((byte)signalId[i-iTS]==(byte)0x15){
 				if (getHardwareVersion()==HW_ID.SHIMMER_3R){
 					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ACCEL_HIGHG_Y;
 					signalDataTypeArray[i+1] = "i12*>";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
+				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ACCEL_MPU_Y;
+					signalDataTypeArray[i+1] = "i16r";
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
 				}
@@ -3456,10 +3563,22 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
 				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ACCEL_MPU_Z;
+					signalDataTypeArray[i+1] = "i16r";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
+				}
 			}
 			else if ((byte)signalId[i-iTS]==(byte)0x17){
 				if (getHardwareVersion()==HW_ID.SHIMMER_3R){
 					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ALT_MAG_X;
+					signalDataTypeArray[i+1] = "i16";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
+				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.MAG_MPU_X;
 					signalDataTypeArray[i+1] = "i16";
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
@@ -3472,10 +3591,22 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
 				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.MAG_MPU_Y;
+					signalDataTypeArray[i+1] = "i16";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
+				}
 			}
 			else if ((byte)signalId[i-iTS]==(byte)0x19){
 				if (getHardwareVersion()==HW_ID.SHIMMER_3R){
 					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ALT_MAG_Z;
+					signalDataTypeArray[i+1] = "i16";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
+				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.MAG_MPU_Z;
 					signalDataTypeArray[i+1] = "i16";
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
@@ -3622,6 +3753,14 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					packetSize=packetSize+2;
 					enabledSensors |= SENSOR_BRIDGE_AMP;
 				} 
+			}
+			else if ((byte)signalId[i-iTS]==SensorSoundLevel.CHANNEL_ID && getHardwareVersion()==HW_ID.SHIMMER_3R){
+				// Sound level (DEV-1413): a signed 16-bit little-endian count of
+				// 0.01 dB(A). A Shimmer3 never sends 0x38 and keeps the unknown
+				// channel handling below.
+				signalNameArray[i+1]=SensorSoundLevel.ObjectClusterSensorName.SOUND_LEVEL;
+				signalDataTypeArray[i+1] = "i16";
+				packetSize=packetSize+2;
 			}
 			else{
 				signalNameArray[i+1]=Byte.toString(signalId[i-iTS]);
@@ -4969,6 +5108,10 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			setButtonStart(true);
 			setShowErrorLedsRtc(true);
 			setShowErrorLedsSd(true);
+			// Byte 232's own default, legacy. Whether it is the Shimmer's is
+			// left as it was: a default the Shimmer was never read for is not
+			// written to it over Bluetooth.
+			mButtonLogMode = 0;
 			
 			setBluetoothBaudRate(9); //460800
 
@@ -4981,6 +5124,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			setSingleTouch(false);
 			setTCXO(false);
 			setLowBattAutoStop(false);
+			setAudioMode(Configuration.Shimmer3.AUDIO_MODE_OFF);
 			
 			setPacketSize(0);
 			mConfigByte0=0;
@@ -5151,6 +5295,13 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 				if(isVerCompatibleWithAnyOf(Configuration.Shimmer3.configOptionLowPowerAutoStop.mListOfCompatibleVersionInfo)) {
 					setLowBattAutoStop((configBytes[configByteLayoutCast.idxSDExperimentConfig1] >> configByteLayoutCast.bitShiftLowBattStop) & configByteLayoutCast.maskLowBattStop);
+				}
+
+				// Kept as read, 0xFF included, so that a full configuration
+				// write gives the Shimmer back its own byte
+				if(configByteLayoutCast.idxButtonLogMode>0 && configBytes.length>configByteLayoutCast.idxButtonLogMode) {
+					mButtonLogMode = configBytes[configByteLayoutCast.idxButtonLogMode] & 0xFF;
+					mIsButtonLogModeKnown = true;
 				}
 					
 				byte[] macIdBytes = new byte[configByteLayoutCast.lengthMacIdBytes];
@@ -5368,6 +5519,15 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		
 					mConfigBytes[configByteLayoutCast.idxSDNumOfShimmers] = (byte) (mTrialNumberOfShimmers & 0xFF);
 				}
+
+				// Byte 232 (DEV-971). The image starts from zeros, so without
+				// this a full write turned the button mode back to legacy. The
+				// rules go first: they hold userButtonEnable and singleTouchStart,
+				// packed into bytes 217 and 218 below, as the firmware will.
+				if(configByteLayoutCast.idxButtonLogMode>0) {
+					applyButtonLogModeRules();
+					mConfigBytes[configByteLayoutCast.idxButtonLogMode] = (byte) getButtonLogModeToWrite();
+				}
 				
 				if(getFirmwareIdentifier()==FW_ID.SDLOG || getFirmwareIdentifier()==FW_ID.LOGANDSTREAM || getFirmwareIdentifier()==FW_ID.STROKARE) {
 					mConfigBytes[configByteLayoutCast.idxSDExperimentConfig0] = (byte) ((mButtonStart & configByteLayoutCast.maskButtonStart) << configByteLayoutCast.bitShiftButtonStart);
@@ -5543,7 +5703,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 				
 			}
 			else if(isSupportedNewImuSensors()){
-				mSensorBMPX80 = new SensorBMP280(this);
+				// The barometer follows isSupportedBmp280(), which an SD header's
+				// pressure sensor ID can set apart from the IMU generation
+				mSensorBMPX80 = isSupportedBmp280()? new SensorBMP280(this):new SensorBMP180(this);
 				addSensorClass(mSensorBMPX80);
 				
 				mSensorLSM303 = new SensorLSM303AH(this);
@@ -5559,7 +5721,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			}
 			
 			else{
-				mSensorBMPX80 = new SensorBMP180(this);
+				mSensorBMPX80 = isSupportedBmp280()? new SensorBMP280(this):new SensorBMP180(this);
 				addSensorClass(mSensorBMPX80);
 				
 				mSensorLSM303 = new SensorLSM303DLHC(this);
@@ -5599,6 +5761,10 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			
 			mSensorLIS2MDL = new SensorLIS2MDL(this);
 			addSensorClass(mSensorLIS2MDL);
+
+			// Every Shimmer3R has the microphone; whether its firmware has the
+			// channel is learnt from configuration byte 233 (DEV-1413)
+			addSensorClass(new SensorSoundLevel(this));
 		}
 	}
 
@@ -5850,6 +6016,11 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 //		}
 		else if(sensorId == Configuration.Shimmer3.SENSOR_ID.HOST_SHIMMER_STREAMING_PROPERTIES){
 			mSensorMap.get(sensorId).setIsEnabled(true);
+			return true;
+		}
+		// The sound level (DEV-1413) has no sensor bitmap bit, so the bitmap
+		// would always turn it off: its state comes from configuration byte 233
+		else if(sensorId == Configuration.Shimmer3.SENSOR_ID.SHIMMER_SOUND_LEVEL){
 			return true;
 		}
 		return false;
@@ -6199,6 +6370,34 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 	private boolean isLowBattAutoStop() {
 		return mLowBattAutoStop;
+	}
+
+	public void setAudioMode(int audioMode) {
+		mAudioMode = audioMode;
+	}
+
+	public int getAudioMode() {
+		return mAudioMode;
+	}
+
+	public static boolean isRawAudioMode(int audioMode) {
+		return audioMode == Configuration.Shimmer3.AUDIO_MODE_FINGERPRINT_AND_RAW || audioMode == Configuration.Shimmer3.AUDIO_MODE_RAW;
+	}
+
+	/** What a config write saves: a raw audio mode drops to Fingerprint only or Off unless raw audio is allowed. */
+	public int getAudioModeToWrite() {
+		if (sIsRawAudioAllowed || !isRawAudioMode(mAudioMode)) {
+			return mAudioMode;
+		}
+		return mAudioMode == Configuration.Shimmer3.AUDIO_MODE_FINGERPRINT_AND_RAW ? Configuration.Shimmer3.AUDIO_MODE_FINGERPRINT : Configuration.Shimmer3.AUDIO_MODE_OFF;
+	}
+
+	public static void setRawAudioAllowed(boolean isAllowed) {
+		sIsRawAudioAllowed = isAllowed;
+	}
+
+	public static boolean isRawAudioAllowed() {
+		return sIsRawAudioAllowed;
 	}
 
 	/**
@@ -6609,6 +6808,163 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	 */
 	public void setButtonStart(int state) {
 		this.mButtonStart = state;
+	}
+
+	/**
+	 * Configuration byte 232 (DEV-971) as the driver holds it: as read from the
+	 * Shimmer, 0xFF included, or as set. {@link #getButtonLogModeCorrected()}
+	 * is what the firmware acts on.
+	 */
+	public int getButtonLogMode() {
+		return mButtonLogMode;
+	}
+
+	/**
+	 * Sets configuration byte 232 (DEV-971) whole. The firmware corrects a
+	 * value it cannot act on to 0 (see {@link ButtonLogMode#correct(int)}).
+	 * Like the field setters, it holds userButtonEnable and singleTouchStart
+	 * as that firmware will ({@link #applyButtonLogModeRules()}).
+	 */
+	public void setButtonLogMode(int value) {
+		mButtonLogMode = value & 0xFF;
+		mIsButtonLogModeKnown = true;
+		applyButtonLogModeRules();
+	}
+
+	/**
+	 * Sets the three fields of configuration byte 232 (DEV-971) at once.
+	 *
+	 * @param buttonMode one of ButtonLogMode.BUTTON_MODE_*
+	 * @param logTriggers one of ButtonLogMode.LOG_TRIGGERS_*, read only when buttonMode is not legacy
+	 * @param ttlInputEnabled whether the TTL input's edges are recorded
+	 */
+	public void setButtonLogMode(int buttonMode, int logTriggers, boolean ttlInputEnabled) {
+		setButtonLogMode(ButtonLogMode.compose(0, buttonMode, logTriggers, ttlInputEnabled));
+	}
+
+	/** What the user button does: one of ButtonLogMode.BUTTON_MODE_*, as the firmware will act on it */
+	public int getButtonMode() {
+		return getButtonLogModeCorrected() & ButtonLogMode.MASK_BUTTON_MODE;
+	}
+
+	/**
+	 * Sets what the user button does (byte 232 bits 0-2). The other two fields
+	 * keep the values last set, so they can be set in any order. Not
+	 * BUTTON_MODE_LEGACY, it holds userButtonEnable at the mode's nearest
+	 * equivalent and clears singleTouchStart where no press can start logging,
+	 * as the firmware does.
+	 *
+	 * @param buttonMode one of ButtonLogMode.BUTTON_MODE_*
+	 */
+	public void setButtonMode(int buttonMode) {
+		setButtonLogMode(ButtonLogMode.compose(mButtonLogMode, buttonMode, ButtonLogMode.getRawLogTriggers(mButtonLogMode), ButtonLogMode.isRawTtlInputEnabled(mButtonLogMode)));
+	}
+
+	/**
+	 * What else starts SD logging: one of ButtonLogMode.LOG_TRIGGERS_*, as the
+	 * firmware will act on it. Always LOG_TRIGGERS_HOST while the button mode
+	 * is legacy, which does not read them.
+	 */
+	public int getLogTriggers() {
+		return (getButtonLogModeCorrected() & ButtonLogMode.MASK_LOG_TRIGGERS) >> ButtonLogMode.BIT_SHIFT_LOG_TRIGGERS;
+	}
+
+	/**
+	 * Sets what else starts SD logging (byte 232 bits 3-4). Read only when the
+	 * button mode is not legacy, but kept for when it is set.
+	 *
+	 * @param logTriggers one of ButtonLogMode.LOG_TRIGGERS_*
+	 */
+	public void setLogTriggers(int logTriggers) {
+		setButtonLogMode(ButtonLogMode.compose(mButtonLogMode, ButtonLogMode.getRawButtonMode(mButtonLogMode), logTriggers, ButtonLogMode.isRawTtlInputEnabled(mButtonLogMode)));
+	}
+
+	/** Whether the TTL input's edges are recorded, as the firmware will act on it */
+	public boolean isTtlInputEnabled() {
+		return (getButtonLogModeCorrected() & ButtonLogMode.MASK_TTL_INPUT)!=0;
+	}
+
+	/** Sets whether the TTL input's edges are recorded (byte 232 bit 5), whatever the button mode */
+	public void setTtlInputEnabled(boolean ttlInputEnabled) {
+		setButtonLogMode(ButtonLogMode.compose(mButtonLogMode, ButtonLogMode.getRawButtonMode(mButtonLogMode), ButtonLogMode.getRawLogTriggers(mButtonLogMode), ttlInputEnabled));
+	}
+
+	/**
+	 * Whether the driver has the Shimmer's own byte 232: read from it, or set
+	 * here. When it has neither, a full configuration write over Bluetooth
+	 * leaves the Shimmer's byte as it is.
+	 */
+	public boolean isButtonLogModeKnown() {
+		return mIsButtonLogModeKnown;
+	}
+
+	/**
+	 * Whether the driver has the Shimmer3R's own byte 233, the microphone's
+	 * configuration ({@link SensorSoundLevel#isAudioConfigKnown(ShimmerDevice)}).
+	 * True where there is no such byte.
+	 */
+	public boolean isAudioConfigKnown() {
+		AbstractSensor abstractSensor = getSensorClass(AbstractSensor.SENSORS.SOUND_LEVEL);
+		return !(abstractSensor instanceof SensorSoundLevel) || ((SensorSoundLevel) abstractSensor).isAudioConfigKnown(this);
+	}
+
+	/**
+	 * Whether byte 232 can be taken at its word: the Shimmer answered the event
+	 * channel probe, or the byte holds a value the firmware keeps. Firmware
+	 * without the byte leaves it 0xFF, which is not one, and the dock cannot
+	 * probe.
+	 */
+	public boolean isButtonLogModeMeaningful() {
+		return (mIsEventChannelSupported!=null && mIsEventChannelSupported) || ButtonLogMode.isValid(mButtonLogMode);
+	}
+
+	/**
+	 * Byte 232 as this Shimmer's firmware will act on it, corrected for its
+	 * board; 0, legacy, where the byte cannot be taken at its word
+	 * ({@link #isButtonLogModeMeaningful()}).
+	 */
+	public int getButtonLogModeCorrected() {
+		if(!isButtonLogModeMeaningful()) {
+			return 0;
+		}
+		return ButtonLogMode.correctForBoard(mButtonLogMode, getHardwareVersion(), getExpansionBoardDetails());
+	}
+
+	/** The byte a full configuration write puts at 232: corrected where meaningful, otherwise as read */
+	protected int getButtonLogModeToWrite() {
+		return isButtonLogModeMeaningful() ? getButtonLogModeCorrected() : mButtonLogMode;
+	}
+
+	/**
+	 * On firmware that has byte 232, does what it does when it takes a
+	 * configuration (ShimConfig_checkAndCorrectConfig): holds userButtonEnable
+	 * (byte 217 bit 5) at the button mode's nearest equivalent, which the legacy
+	 * mode leaves as it is, and clears singleTouchStart (byte 218 bit 7). That
+	 * firmware is LogAndStream from the release that brought SET_FEATURE, none
+	 * of it built with single touch (IS_SUPPORTED_SINGLE_TOUCH is 0 in
+	 * log-and-stream-common), so it clears the bit whatever byte 232 holds.
+	 * Other firmware changes neither here.
+	 */
+	protected void applyButtonLogModeRules() {
+		if(!mShimmerVerObject.isSupportedSetFeature()) {
+			return;
+		}
+		setSingleTouch(false);
+		setButtonStart(ButtonLogMode.getNearestUserButtonEnable(getButtonLogModeCorrected(), isButtonStart()));
+	}
+
+	/**
+	 * The Shimmer's answer to the event channel probe (DEV-971): true if it
+	 * ACKed SET_FEATURE's FEATURE_EVENT_STREAM, false if it NACKed it or its
+	 * firmware is older than SET_FEATURE, null until asked. Not version-based:
+	 * the event channel's builds report the release before them.
+	 */
+	public Boolean isEventChannelSupported() {
+		return mIsEventChannelSupported;
+	}
+
+	protected void setEventChannelSupported(Boolean isEventChannelSupported) {
+		mIsEventChannelSupported = isEventChannelSupported;
 	}
 	
 	protected void setDisableBluetooth(int state) {
@@ -9328,6 +9684,13 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		}
 	}
 
+	/** Shimmer3R low-noise accel range: 0 = +/-2g, 1 = +/-4g, 2 = +/-8g, 3 = +/-16g */
+	protected void setLSM6DSVAccelRange(int i){
+		if(mSensorLSM6DSV!=null){
+			mSensorLSM6DSV.setLSM6DSVAccelRange(i);
+		}
+	}
+
 	/**
 	 * @param mMPU9150MPLSamplingRate the mMPU9150MPLSamplingRate to set
 	 */
@@ -9703,6 +10066,15 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			case(Configuration.Shimmer3.GuiLabelConfig.EXPERIMENT_SYNC_WHEN_LOGGING):
 				returnValue = isSyncWhenLogging();
 	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.BUTTON_MODE):
+				returnValue = getButtonMode();
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.LOG_TRIGGERS):
+				returnValue = getLogTriggers();
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.TTL_INPUT):
+				returnValue = isTtlInputEnabled();
+	        	break;
 			
 			case(Configuration.Shimmer3.GuiLabelConfig.KINEMATIC_LPM): 
 				if(isLSM303DigitalAccelLPM()&&checkLowPowerGyro()&&checkLowPowerMag()) {
@@ -9721,6 +10093,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 			case(Configuration.Shimmer3.GuiLabelConfig.LOW_POWER_AUTOSTOP):
 				returnValue = isLowBattAutoStop();
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.AUDIO_MODE):
+				returnValue = getAudioMode();
 	        	break;
 
 			case(Configuration.Shimmer3.GuiLabelConfig.BLUETOOTH_BAUD_RATE):
@@ -9873,6 +10248,15 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 				setDisableBluetooth(!(boolean)valueToSet);
 				setSyncWhenLogging((boolean)valueToSet);
 	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.BUTTON_MODE):
+				setButtonMode((int)valueToSet);
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.LOG_TRIGGERS):
+				setLogTriggers((int)valueToSet);
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.TTL_INPUT):
+				setTtlInputEnabled((boolean)valueToSet);
+	        	break;
 
 			case(Configuration.Shimmer3.GuiLabelConfig.KINEMATIC_LPM):
 				setLowPowerAccelWR((boolean)valueToSet); 
@@ -9889,6 +10273,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 			case(Configuration.Shimmer3.GuiLabelConfig.LOW_POWER_AUTOSTOP):
             	setLowBattAutoStop((boolean)valueToSet);
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.AUDIO_MODE):
+            	setAudioMode(isVerCompatibleWithAnyOf(Configuration.Shimmer3.configOptionAudioMode.mListOfCompatibleVersionInfo) ? (int)valueToSet : Configuration.Shimmer3.AUDIO_MODE_OFF);
 	        	break;
 
 			case(Configuration.Shimmer3.GuiLabelConfig.BLUETOOTH_BAUD_RATE):
@@ -10138,6 +10525,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		configMapForDb.put(DatabaseConfigHandleShimmerObject.TRIAL_DURATION_MAXIMUM, (double) getTrialDurationMaximumInSecs());
 
 		configMapForDb.put(ShimmerDevice.DatabaseConfigHandle.LOW_POWER_AUTOSTOP, (double) (isLowBattAutoStop()? 1:0));
+		configMapForDb.put(ShimmerDevice.DatabaseConfigHandle.AUDIO_MODE, (double) getAudioMode());
 
 		//Now handled in the algorithm class in super
 		/**
@@ -10186,6 +10574,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		}
 		if(mapOfConfigPerShimmer.containsKey(DatabaseConfigHandle.LOW_POWER_AUTOSTOP)){
 			setLowBattAutoStop(((Double) mapOfConfigPerShimmer.get(DatabaseConfigHandle.LOW_POWER_AUTOSTOP))>0? true:false);
+		}
+		if(mapOfConfigPerShimmer.containsKey(DatabaseConfigHandle.AUDIO_MODE)){
+			setAudioMode(((Double) mapOfConfigPerShimmer.get(DatabaseConfigHandle.AUDIO_MODE)).intValue());
 		}
 		
 		//EXG Configuration
@@ -10833,9 +11224,17 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	/** Returns true if the Shimmer is using new sensors. These sensors are:
 	 * <li> Use BMP280 instead of BMP180 as barometer. 
 	 * 
+	 * <p>
+	 * If an SD log file's header names its pressure sensor (see
+	 * {@link #setPressureSensorIdFromSdHeader(int)}), that answer is used
+	 * instead of the board revision.
+	 * 
 	 * @return
 	 */
 	public boolean isSupportedBmp280() {
+		if(mPressureSensorIdSdHeader!=null && mPressureSensorIdSdHeader.isPresent() && getHardwareVersion()==HW_ID.SHIMMER_3){
+			return mPressureSensorIdSdHeader.isSensor(PRESSURE_SENSOR_ID.BMP280);
+		}
 		return isSupportedNewImuSensors();
 	}
 
@@ -10850,37 +11249,189 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	 * SR number/revision and the firmware version that produces the new output
 	 * format.
 	 *
-	 * @return true if the connected Shimmer3R board revision and firmware version indicate BMP581 output support
+	 * <p>
+	 * If the Shimmer has reported its pressure sensor in-band (the sensor ID in
+	 * its PRESSURE_CALIBRATION_COEFFICIENTS_RESPONSE, LogAndStream_Shimmer3R
+	 * v1.01.007 onwards), that answer is used and overrides the SR-number rule
+	 * in either direction. Otherwise, e.g. when the firmware NACKs the command
+	 * or is too old to have it, the SR-number rule decides.
+	 *
+	 * <p>
+	 * An SD log file's header names its pressure sensor from
+	 * LogAndStream_Shimmer3R v1.01.018 (see
+	 * {@link #setPressureSensorIdFromSdHeader(int)}), and that overrides the
+	 * SR-number rule in the same way.
+	 *
+	 * @return true if the connected Shimmer3R reported a BMP581, or if its board revision and firmware version indicate BMP581 output support
 	 */
 	public boolean isSupportedBmp581() {
+		if(mPressureSensorIdInBand!=null && getHardwareVersion()==HW_ID.SHIMMER_3R){
+			return mPressureSensorIdInBand==PRESSURE_SENSOR_ID.BMP581;
+		}
+		if(mPressureSensorIdSdHeader!=null && mPressureSensorIdSdHeader.isPresent() && getHardwareVersion()==HW_ID.SHIMMER_3R){
+			return mPressureSensorIdSdHeader.isSensor(PRESSURE_SENSOR_ID.BMP581);
+		}
 		return isSupportedBmp581(getShimmerVerObject(), getExpansionBoardDetails());
 	}
 
+	/** The SR-number rule alone, used when the Shimmer hasn't identified its
+	 * pressure sensor in-band and for SD log files whose header doesn't name
+	 * it. It mirrors the firmware's own fallback,
+	 * ShimBrd_isBmp581PresentPerSrNumber() in log-and-stream-common
+	 * Boards/shimmer_boards.c, plus a firmware-version guard.
+	 *
+	 * @param svo the Shimmer's version details
+	 * @param ebd the Shimmer's expansion board details
+	 * @return true if a Shimmer3R with this board and firmware carries a BMP581
+	 */
 	public static boolean isSupportedBmp581(ShimmerVerObject svo, ExpansionBoardDetails ebd) {
 		if(svo==null || ebd==null || svo.getHardwareVersion()!=HW_ID.SHIMMER_3R){
 			return false;
 		}
 
-		// SR48 (GSR+): BMP581 spans two bands - 7.2..7.x AND 8.2 and above.
-		// 7.0/7.1 and 8.0/8.1 are BMP390, so a single lexicographic ">=" can't
-		// express it (8.0/8.1 fall between the two BMP581 bands).
-		boolean sr48Bmp581 =
-				(ebd.getExpansionBoardId()==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED
-						&& ebd.getExpansionBoardRev()==7
-						&& ebd.getExpansionBoardRevSpecial()>=2)                  // SR48 7.2..7.x
-				|| ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED, 8, 2);   // SR48 8.2 and above
-
+		// Fitted models (">=" applies to both rev fields): SR31-11-2, SR38-4-2,
+		// SR47-8-2, SR48-7-2, SR48-8-2, SR49-4-2. SR48 (GSR+) has two BMP581
+		// bands, 7.2..7.x and 8.2 onwards: 8.0/8.1 went back to the BMP390, so
+		// the rev-7 band is ">= 7.2 and not >= 8.0". An unprogrammed card (board
+		// ID 0x00 or 0xFF) matches none of these IDs.
 		boolean boardEligible =
-				   ebd.isSrNumberGte(HW_ID_SR_CODES.SHIMMER3,              11, 2)  // SR31 >= 11.2
-				|| ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_EXG_UNIFIED,   8, 2)  // SR47 >= 8.2
-				|| sr48Bmp581                                                     // SR48 7.2..7.x and 8.2+
-				|| ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_BR_AMP_UNIFIED, 4, 2); // SR49 >= 4.2
+				   ebd.isSrNumberGte(HW_ID_SR_CODES.SHIMMER3,               11, 2)  // SR31 >= 11.2
+				|| ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_PROTO3_DELUXE,   4, 2)  // SR38 >= 4.2
+				|| ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_EXG_UNIFIED,     8, 2)  // SR47 >= 8.2
+				|| (ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED,    7, 2)
+						&& !ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED, 8, 0)) // SR48 7.2..7.x
+				|| ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED,     8, 2)  // SR48 >= 8.2
+				|| ebd.isSrNumberGte(HW_ID_SR_CODES.EXP_BRD_BR_AMP_UNIFIED,  4, 2); // SR49 >= 4.2
 
 		// Format guard: BMP581 (pre-compensated) output only exists from
 		// LogAndStream_Shimmer3R v1.01.006 onwards.
 		boolean fwEligible = svo.compareVersions(FW_ID.LOGANDSTREAM, 1, 1, 6);
 
 		return boardEligible && fwEligible;
+	}
+
+	/** Records the pressure sensor a Shimmer3R reported in-band and, if the
+	 * sensor class in use is not the one it names, rebuilds the sensor classes
+	 * around the reported sensor. The rebuild is what would have happened had
+	 * the sensor been known when the daughter card ID arrived: the config bytes,
+	 * which the Shimmer sends before this response while connecting, are parsed
+	 * again so the new sensor class picks up its settings (e.g. oversampling).
+	 *
+	 * @param pressureSensorId the sensor ID from the response, a {@link PRESSURE_SENSOR_ID}
+	 */
+	public void setPressureSensorIdInBand(int pressureSensorId) {
+		mPressureSensorIdInBand = pressureSensorId;
+
+		if(isShimmerGen3R()){
+			boolean bmp581InUse = mSensorBMPX80.mSensorType==SENSORS.BMP581;
+			if(bmp581InUse!=isSupportedBmp581()){
+				consolePrintLn("Pressure sensor reported in-band (ID " + pressureSensorId + ") differs from the SR-number rule, switching to " + (isSupportedBmp581()? "BMP581":"BMP390"));
+				sensorAndConfigMapsCreate();
+				if(mShimmerUsingConfigFromInfoMem && ConfigByteLayout.checkConfigBytesValid(mConfigBytes)){
+					configBytesParse(mConfigBytes, COMMUNICATION_TYPE.BLUETOOTH);
+				}
+			}
+		}
+	}
+
+	/**
+	 * @return the pressure sensor the Shimmer reported in-band (a {@link PRESSURE_SENSOR_ID}), or null if it hasn't
+	 */
+	public Integer getPressureSensorIdInBand() {
+		return mPressureSensorIdInBand;
+	}
+
+	/** Applies the pressure sensor an SD log file's header records at offset
+	 * 224. The byte is ignored (the SR-number rule decides, as before) unless
+	 * the firmware is new enough to write it. Call this after the version and
+	 * expansion board details are set, because setting the board clears it,
+	 * and before {@link #sensorAndConfigMapsCreate()}, which builds the
+	 * pressure sensor class from it.
+	 *
+	 * @param headerValue the byte at {@link SdHeaderPressureSensorId#SD_HEADER_INDEX}, 0-255
+	 * @return what the byte means for this file
+	 */
+	public SdHeaderPressureSensorId setPressureSensorIdFromSdHeader(int headerValue) {
+		SdHeaderPressureSensorId sdHeaderId = SdHeaderPressureSensorId.parse(getShimmerVerObject(), headerValue);
+
+		mPressureSensorIdSdHeader = sdHeaderId;
+
+		boolean isShimmer3R = getHardwareVersion()==HW_ID.SHIMMER_3R;
+		boolean isNewerSensorPerSrRule = isShimmer3R?
+				isSupportedBmp581(getShimmerVerObject(), getExpansionBoardDetails()):isSupportedNewImuSensors();
+
+		if(sdHeaderId.isKnown()){
+			boolean isNewerSensorPerHeader = sdHeaderId.isSensor(isShimmer3R? PRESSURE_SENSOR_ID.BMP581:PRESSURE_SENSOR_ID.BMP280);
+			if(isNewerSensorPerHeader!=isNewerSensorPerSrRule){
+				consolePrintLn("Pressure sensor in the SD header, " + sdHeaderId + ", differs from the SR-number rule, using the SD header");
+			}
+			if(sdHeaderId.isInferred()){
+				consolePrintErrLn("Pressure sensor in the SD header, " + sdHeaderId + ", was not confirmed by chip ID");
+			}
+		} else if(sdHeaderId.getState()==SdHeaderPressureSensorId.STATE.UNKNOWN){
+			consolePrintErrLn("Pressure sensor in the SD header, " + sdHeaderId + ", is not one this parser knows, pressure and temperature will be uncalibrated");
+		}
+		return sdHeaderId;
+	}
+
+	/**
+	 * @return the pressure sensor ID applied from an SD log file's header, or
+	 *         null if none has been applied
+	 */
+	public SdHeaderPressureSensorId getPressureSensorIdSdHeader() {
+		return mPressureSensorIdSdHeader;
+	}
+
+	/**
+	 * @return true if an SD log file's header says the pressure sensor was
+	 *         inferred from the SR number rather than confirmed by chip ID
+	 */
+	public boolean isPressureSensorInferred() {
+		return mPressureSensorIdSdHeader!=null && mPressureSensorIdSdHeader.isPresent() && mPressureSensorIdSdHeader.isInferred();
+	}
+
+	/**
+	 * @return false if an SD log file's header names a pressure sensor this
+	 *         parser doesn't know, or says none is fitted, in which case the
+	 *         pressure and temperature channels are emitted uncalibrated
+	 */
+	public boolean isPressureSensorCalibratable() {
+		return mPressureSensorIdSdHeader==null || !mPressureSensorIdSdHeader.isUncalibrated();
+	}
+
+	/**
+	 * @param pressureSensorId a {@link PRESSURE_SENSOR_ID}
+	 * @return the number of coefficient bytes that follow this sensor ID in a
+	 *         PRESSURE_CALIBRATION_COEFFICIENTS_RESPONSE, or -1 if the ID is unknown
+	 */
+	public static int getPressureCalibCoefficientByteLength(int pressureSensorId) {
+		switch(pressureSensorId){
+			case PRESSURE_SENSOR_ID.BMP180:
+				return 22;
+			case PRESSURE_SENSOR_ID.BMP280:
+				return 24;
+			case PRESSURE_SENSOR_ID.BMP390:
+				return 21;
+			case PRESSURE_SENSOR_ID.BMP581:
+				return 0; // self-compensating, no coefficients
+			default:
+				return -1;
+		}
+	}
+
+	@Override
+	public void setExpansionBoardDetails(ExpansionBoardDetails eBD){
+		super.setExpansionBoardDetails(eBD);
+		// A different board may carry a different pressure sensor
+		mPressureSensorIdInBand = null;
+		mPressureSensorIdSdHeader = null;
+	}
+
+	@Override
+	public void clearExpansionBoardDetails(){
+		super.clearExpansionBoardDetails();
+		mPressureSensorIdInBand = null;
+		mPressureSensorIdSdHeader = null;
 	}
 
 	/** Returns true if the Shimmer is using new sensors. These sensors are:
