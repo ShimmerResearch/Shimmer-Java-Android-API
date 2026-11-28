@@ -59,6 +59,17 @@ public class API_00014_VerisenseNeuroLynQVersionTest {
 		assertEquals(gqFirmwareLabel + " v2.1.1", NODE.getFirmwareVersionParsed());
 	}
 
+	/**
+	 * Its firmware version code is a GQ's, so whatever keys on the code - the width of a
+	 * GQ's timestamp among them - treats it as a GQ. It was -1, the ladder keying on the
+	 * GQ's hardware IDs only.
+	 */
+	@Test
+	public void itsFirmwareVersionCodeIsAGqs() {
+		assertEquals(6, GQ.mFirmwareVersionCode);
+		assertEquals(GQ.mFirmwareVersionCode, NODE.mFirmwareVersionCode);
+	}
+
 	/** Docked, its InfoMem image and clock are read and written as a GQ's are */
 	@Test
 	public void itIsConfiguredOverTheDockLinkAsAGqIs() {
