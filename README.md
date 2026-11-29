@@ -4,7 +4,7 @@ Best examples to start with are
 * SensorMapsExample (ShimmerPCBasicExamples project)
 * ShimmerPCExample (ShimmerPCBasicExamples project)
 
-For help with using on Ubuntu please check the [wiki](https://github.com/ShimmerEngineering/Shimmer-Java-Android-API/wiki).
+For help with using on Ubuntu please check the [wiki](https://github.com/ShimmerResearch/Shimmer-Java-Android-API/wiki).
 
 ## Hardware tests
 
