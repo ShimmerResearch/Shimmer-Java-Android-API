@@ -2003,6 +2003,44 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	public long endTimeMinutes = 0;
 	public long endTimeTicksLatest = -1;
 
+	/** Whether {@link #getHubPpgColumnsWarning()} has been printed for this device */
+	private boolean hasWarnedHubPpgColumns = false;
+
+	/**
+	 * @return the DEV-1619 warning when this device's hub PPG columns are not what
+	 *         their names say (a Pulse+ on firmware earlier than 2.02.000), else null
+	 * @see SensorMAX86176#WARNING_COLUMNS_BEFORE_FW_2_02_000
+	 */
+	public String getHubPpgColumnsWarning() {
+		SensorMAX86176 sensorMax86176 = getSensorMax86176();
+		if(sensorMax86176!=null && !sensorMax86176.isSampleCountInBlock()) {
+			return SensorMAX86176.WARNING_COLUMNS_BEFORE_FW_2_02_000;
+		}
+		return null;
+	}
+
+	/** @return true once {@link #getHubPpgColumnsWarning()} has been printed for this device */
+	public boolean hasWarnedHubPpgColumns() {
+		return hasWarnedHubPpgColumns;
+	}
+
+	/**
+	 * Print {@link #getHubPpgColumnsWarning()} the first time this device decodes
+	 * a hub PPG block it applies to. Printed whatever the verbose mode, as the
+	 * light-rate warning in UtilCsvSplitting is: it is about the data, not a debug
+	 * trace.
+	 */
+	private void warnOnceIfHubPpgColumnsMislabelled() {
+		if(hasWarnedHubPpgColumns) {
+			return;
+		}
+		String warning = getHubPpgColumnsWarning();
+		if(warning!=null) {
+			hasWarnedHubPpgColumns = true;
+			System.out.println("WARNING!!! " + getUniqueId() + ", firmware " + getFirmwareVersionParsed() + ": " + warning);
+		}
+	}
+
 	/** The CRC that ends every streamed data-block frame (sensor ID, end ticks, data, CRC) */
 	public static final int STREAM_FRAME_CRC_BYTES = 2;
 	/** Passed for a data block's length when nothing says what it is, as in a stored payload */
@@ -2181,6 +2219,10 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		if(dataStartIndex + blockBytes > byteBuffer.length) {
 			throw new IOException("Hub PPG block (sensor ID 4) from FW " + fwVersion + " holds " + sampleCount + " samples of " + bytesPerSample
 					+ " bytes, more than the buffer has left. " + blockLocation);
+		}
+		if(!sensorMax86176.isSampleCountInBlock()) {
+			// About to be decoded, under column names that do not hold (DEV-1619)
+			warnOnceIfHubPpgColumnsMislabelled();
 		}
 		return sampleCount;
 	}

@@ -31,21 +31,28 @@ import com.shimmerresearch.verisense.VerisenseDevice;
  * <ul>
  * <li><b>FW 2.02.000 and later</b>
  * ({@link VerisenseDevice#isPayloadDesignV15orAbove()}): a one-byte sample
- * count, then that many samples, each a 24-bit little-endian count for every
- * ENABLED channel of green, IR and red, in that order (3, 6 or 9 bytes).</li>
+ * count, then that many samples, each a value for every ENABLED channel of
+ * green, IR and red, in that order (3, 6 or 9 bytes). Each value is a SIGNED
+ * 24-bit little-endian integer: the MAX86176's 20-bit two's-complement reading
+ * with its FIFO tag stripped and the sign extended, so -524288 to 524287, and
+ * exposure overflow reads full scale, 0x07FFFF (DEV-1619). All three channels
+ * are on photodiode PD1.</li>
  * <li><b>Earlier firmware</b>: N samples of all three channels (9 bytes), with
  * no count. Any PPG enable bit, blue included, made the hub record all three,
  * so this class shows all three for such a recording whatever was enabled
  * ({@link #handleSpecCasesAfterSensorMapUpdateFromEnabledSensors()}). Without
  * a count, N can only come from the block's length, which a live stream frame
- * gives and a stored payload does not (DEV-1193).</li>
+ * gives and a stored payload does not (DEV-1193). The values are decoded as
+ * they always were, unsigned 24-bit, but the columns are not what their names
+ * say ({@link #WARNING_COLUMNS_BEFORE_FW_2_02_000}, DEV-1619): the device
+ * warns once when it decodes one.</li>
  * </ul>
- * The counts are the AFE's own, not masked and not scaled: the hub's automatic
- * exposure control sets the LED currents and gains, and nothing in the header
- * says what they were, so there is nothing to convert them with. Channel names
- * are the ones the first-generation PPG channels use (PPG_Green, PPG_IR,
- * PPG_Red), and so are the enable bits and sensor IDs. Blue is not offered:
- * the board has no blue LED.
+ * The values are the AFE's own, not scaled: the hub's automatic exposure
+ * control sets the LED currents and gains, and nothing in the header says what
+ * they were, so there is nothing to convert them with. Channel names are the
+ * ones the first-generation PPG channels use (PPG_Green, PPG_IR, PPG_Red), and
+ * so are the enable bits and sensor IDs. Blue is not offered: the board has no
+ * blue LED.
  * <p>
  * The rate is 25 Hz, or 200 Hz when FW 2.02.000 or later is asked for 200 Hz
  * or more by PPG_SR (bits 4..2 of PPG_MODE_CONFIG2, payload header byte 21 or
@@ -88,6 +95,17 @@ public class SensorMAX86176 extends SensorMAX86916 {
 			Configuration.Verisense.SENSOR_ID.MAX86916_PPG_GREEN,
 			Configuration.Verisense.SENSOR_ID.MAX86XXX_PPG_IR,
 			Configuration.Verisense.SENSOR_ID.MAX86XXX_PPG_RED));
+
+	/**
+	 * What a Pulse+ hub PPG recording from firmware earlier than 2.02.000 really
+	 * holds (DEV-1619). The hub's frame has six MAX86176 FIFO words, each a 4-bit
+	 * tag over 20-bit data, and that firmware packed the first three as green, IR
+	 * and red.
+	 */
+	public static final String WARNING_COLUMNS_BEFORE_FW_2_02_000 = "Pulse+ hub PPG from firmware earlier than v2.02.000 is not what its"
+			+ " columns say (DEV-1619): PPG_Green is green, but PPG_IR is green on photodiode PD3, PPG_Red is IR on"
+			+ " PD2 with the MAX86176 FIFO tag still in bits 23..20, and red was not recorded. The values are shown"
+			+ " as recorded.";
 
 	/** The PPG enable bits: header byte 17 or operational config GEN_CFG_1, blue included */
 	private static final long ANY_PPG_ENABLE_BITS = Configuration.Verisense.SensorBitmap.MAX86916_PPG_GREEN
@@ -136,31 +154,44 @@ public class SensorMAX86176 extends SensorMAX86916 {
 	//--------- Sensor info end --------------
 
 	//--------- Channel info start --------------
+	/** FW 2.02.000 and later: signed 24-bit (DEV-1619) */
 	public static final ChannelDetails CHANNEL_MAX86176_PPG_GREEN = createChannel(
-			ObjectClusterSensorName.PPG_GREEN, DatabaseChannelHandles.MAX86176_PPG_GREEN);
+			ObjectClusterSensorName.PPG_GREEN, DatabaseChannelHandles.MAX86176_PPG_GREEN, CHANNEL_DATA_TYPE.INT24);
 	public static final ChannelDetails CHANNEL_MAX86176_PPG_IR = createChannel(
-			ObjectClusterSensorName.PPG_IR, DatabaseChannelHandles.MAX86176_PPG_IR);
+			ObjectClusterSensorName.PPG_IR, DatabaseChannelHandles.MAX86176_PPG_IR, CHANNEL_DATA_TYPE.INT24);
 	public static final ChannelDetails CHANNEL_MAX86176_PPG_RED = createChannel(
-			ObjectClusterSensorName.PPG_RED, DatabaseChannelHandles.MAX86176_PPG_RED);
+			ObjectClusterSensorName.PPG_RED, DatabaseChannelHandles.MAX86176_PPG_RED, CHANNEL_DATA_TYPE.INT24);
 
-	/** 24-bit little-endian raw counts, calibrated value equal to the raw one */
-	private static ChannelDetails createChannel(String objectClusterName, String databaseHandle) {
+	/** Earlier firmware: unsigned 24-bit, as recorded (see {@link #WARNING_COLUMNS_BEFORE_FW_2_02_000}) */
+	public static final ChannelDetails CHANNEL_MAX86176_PPG_GREEN_BEFORE_FW_2_02_000 = createChannel(
+			ObjectClusterSensorName.PPG_GREEN, DatabaseChannelHandles.MAX86176_PPG_GREEN, CHANNEL_DATA_TYPE.UINT24);
+	public static final ChannelDetails CHANNEL_MAX86176_PPG_IR_BEFORE_FW_2_02_000 = createChannel(
+			ObjectClusterSensorName.PPG_IR, DatabaseChannelHandles.MAX86176_PPG_IR, CHANNEL_DATA_TYPE.UINT24);
+	public static final ChannelDetails CHANNEL_MAX86176_PPG_RED_BEFORE_FW_2_02_000 = createChannel(
+			ObjectClusterSensorName.PPG_RED, DatabaseChannelHandles.MAX86176_PPG_RED, CHANNEL_DATA_TYPE.UINT24);
+
+	/** 24-bit little-endian values, calibrated value equal to the raw one */
+	private static ChannelDetails createChannel(String objectClusterName, String databaseHandle, CHANNEL_DATA_TYPE dataType) {
 		return new ChannelDetails(
 				objectClusterName,
 				objectClusterName,
 				databaseHandle,
-				CHANNEL_DATA_TYPE.UINT24, BYTES_PER_CHANNEL, CHANNEL_DATA_ENDIAN.LSB,
+				dataType, BYTES_PER_CHANNEL, CHANNEL_DATA_ENDIAN.LSB,
 				CHANNEL_UNITS.NO_UNITS,
 				Arrays.asList(CHANNEL_TYPE.CAL, CHANNEL_TYPE.UNCAL));
 	}
 
-	public static final Map<String, ChannelDetails> CHANNEL_MAP_REF;
-	static {
+	public static final Map<String, ChannelDetails> CHANNEL_MAP_REF = createChannelMap(
+			CHANNEL_MAX86176_PPG_RED, CHANNEL_MAX86176_PPG_IR, CHANNEL_MAX86176_PPG_GREEN);
+	public static final Map<String, ChannelDetails> CHANNEL_MAP_REF_BEFORE_FW_2_02_000 = createChannelMap(
+			CHANNEL_MAX86176_PPG_RED_BEFORE_FW_2_02_000, CHANNEL_MAX86176_PPG_IR_BEFORE_FW_2_02_000, CHANNEL_MAX86176_PPG_GREEN_BEFORE_FW_2_02_000);
+
+	private static Map<String, ChannelDetails> createChannelMap(ChannelDetails red, ChannelDetails ir, ChannelDetails green) {
 		Map<String, ChannelDetails> aMap = new LinkedHashMap<String, ChannelDetails>();
-		aMap.put(ObjectClusterSensorName.PPG_RED, CHANNEL_MAX86176_PPG_RED);
-		aMap.put(ObjectClusterSensorName.PPG_IR, CHANNEL_MAX86176_PPG_IR);
-		aMap.put(ObjectClusterSensorName.PPG_GREEN, CHANNEL_MAX86176_PPG_GREEN);
-		CHANNEL_MAP_REF = Collections.unmodifiableMap(aMap);
+		aMap.put(ObjectClusterSensorName.PPG_RED, red);
+		aMap.put(ObjectClusterSensorName.PPG_IR, ir);
+		aMap.put(ObjectClusterSensorName.PPG_GREEN, green);
+		return Collections.unmodifiableMap(aMap);
 	}
 	//--------- Channel info end --------------
 
@@ -168,9 +199,11 @@ public class SensorMAX86176 extends SensorMAX86916 {
 		super(SENSORS.MAX86176, verisenseDevice);
 	}
 
+	/** The device's firmware version is set before its sensor classes are created, so it picks the encoding */
 	@Override
 	public void generateSensorMap() {
-		super.createLocalSensorMapWithCustomParser(SENSOR_MAP_REF, CHANNEL_MAP_REF);
+		super.createLocalSensorMapWithCustomParser(SENSOR_MAP_REF,
+				isSampleCountInBlock()? CHANNEL_MAP_REF:CHANNEL_MAP_REF_BEFORE_FW_2_02_000);
 	}
 
 	@Override
@@ -187,7 +220,8 @@ public class SensorMAX86176 extends SensorMAX86916 {
 
 	@Override
 	public ObjectCluster processDataCustom(SensorDetails sensorDetails, byte[] rawData, COMMUNICATION_TYPE commType, ObjectCluster objectCluster, boolean isTimeSyncEnabled, double pcTimestampMs) {
-		// No masking: all 24 bits are the count (red's top nibble is legitimately set)
+		// No masking: from FW 2.02.000 the firmware has stripped the FIFO tag already,
+		// and before it the values are shown as recorded (tag included, DEV-1619)
 		objectCluster = sensorDetails.processDataCommon(rawData, commType, objectCluster, isTimeSyncEnabled, pcTimestampMs);
 		for(ChannelDetails channelDetails:sensorDetails.mListOfChannels) {
 			double ppgUncal = objectCluster.getFormatClusterValue(channelDetails, CHANNEL_TYPE.UNCAL);

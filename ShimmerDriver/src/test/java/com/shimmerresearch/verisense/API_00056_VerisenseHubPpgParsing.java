@@ -9,6 +9,7 @@ import static org.junit.Assert.fail;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -38,10 +39,11 @@ import com.shimmerresearch.verisense.sensors.SensorMAX86176;
  * (verisense-firmware docs/VERISENSE_SENSOR_DATA_STORAGE_FORMAT.md section 4.4):
  * <ul>
  * <li>FW 2.02.000 and later: {@code [count:u8]}, then {@code count} samples of
- * the enabled channels of green, IR and red, each a 24-bit little-endian count,
- * in that order. Enables: header byte 17 / GEN_CFG_1, green 0x40, red 0x20, IR
- * 0x10; blue (0x04) ignored.</li>
- * <li>Earlier: N samples x 9 bytes (green, IR, red), no count. N comes from a
+ * the enabled channels of green, IR and red, each a SIGNED 24-bit
+ * little-endian integer (DEV-1619), in that order. Enables: header byte 17 /
+ * GEN_CFG_1, green 0x40, red 0x20, IR 0x10; blue (0x04) ignored.</li>
+ * <li>Earlier: N samples x 9 bytes, no count, decoded unsigned as before, with
+ * a warning that "IR" and "red" are not those LEDs (DEV-1619). N comes from a
  * stream frame's length; a stored payload cannot give it (DEV-1193).</li>
  * <li>Rate: 25 Hz, or 200 Hz from FW 2.02.000 when PPG_SR (header byte 21 /
  * op byte 60, bits 4..2) is 2 or more.</li>
@@ -260,16 +262,15 @@ public class API_00056_VerisenseHubPpgParsing {
 	public void test002_greenAndRed() throws IOException {
 		VerisenseDevice device = setupStoredDevice(FW_2_2_0, GREEN | RED, 0);
 		byte[] block = countedBlock(0x102030,
-				sample(0x010203, null, 0x1ABCDE),
-				sample(0xB7FFFF, null, 0x000001));
+				sample(0x010203, null, -0x01ABCD),
+				sample(0x07FFFF, null, 0x000001));
 		assertEquals(4 + 13, block.length);
 
 		DataBlockDetails dataBlockDetails = parseStoredBlock(device, block);
 		assertEquals(13, dataBlockDetails.getQtySensorDataBytesInDatablockRaw());
-		// Unmasked and unsigned: red's top nibble is set, 0xB7FFFF is the AEC start code
 		assertSamples(dataBlockDetails,
-				sample(0x010203, null, 0x1ABCDE),
-				sample(0xB7FFFF, null, 0x000001));
+				sample(0x010203, null, -0x01ABCD),
+				sample(0x07FFFF, null, 0x000001));
 	}
 
 	/** The spec's vector: IR only, count 3, 10 bytes of data */
@@ -277,17 +278,17 @@ public class API_00056_VerisenseHubPpgParsing {
 	public void test003_irOnly() throws IOException {
 		VerisenseDevice device = setupStoredDevice(FW_2_2_0, IR, 0);
 		byte[] block = countedBlock(0x000100,
-				sample(null, 0x111111, null),
-				sample(null, 0x222222, null),
-				sample(null, 0x333333, null));
+				sample(null, 0x011111, null),
+				sample(null, 0x022222, null),
+				sample(null, 0x033333, null));
 		assertEquals(4 + 10, block.length);
 
 		DataBlockDetails dataBlockDetails = parseStoredBlock(device, block);
 		assertEquals(10, dataBlockDetails.getQtySensorDataBytesInDatablockRaw());
 		assertSamples(dataBlockDetails,
-				sample(null, 0x111111, null),
-				sample(null, 0x222222, null),
-				sample(null, 0x333333, null));
+				sample(null, 0x011111, null),
+				sample(null, 0x022222, null),
+				sample(null, 0x033333, null));
 	}
 
 	/**
@@ -297,12 +298,12 @@ public class API_00056_VerisenseHubPpgParsing {
 	@Test
 	public void test004_allThree() throws IOException {
 		VerisenseDevice device = setupStoredDevice(FW_2_2_0, GREEN | IR | RED, 0);
-		byte[] block = countedBlock(0x000100, sample(0x0A0B0C, 0x0D0E0F, 0x101112));
+		byte[] block = countedBlock(0x000100, sample(0x010203, 0x040506, -0x070809));
 		assertEquals(4 + 10, block.length);
 
 		DataBlockDetails dataBlockDetails = parseStoredBlock(device, block);
 		assertEquals(10, dataBlockDetails.getQtySensorDataBytesInDatablockRaw());
-		assertSamples(dataBlockDetails, sample(0x0A0B0C, 0x0D0E0F, 0x101112));
+		assertSamples(dataBlockDetails, sample(0x010203, 0x040506, -0x070809));
 	}
 
 	/** Every subset of the three channels lays out in green, IR, red order */
@@ -320,7 +321,7 @@ public class API_00056_VerisenseHubPpgParsing {
 			for(int s=0;s<samples.length;s++) {
 				Integer[] values = new Integer[3];
 				for(int c=0;c<3;c++) {
-					values[c] = ((subset & (1<<c))!=0)? (0x100000*(c+1) + 0x101*s + subset):null;
+					values[c] = ((subset & (1<<c))!=0)? (0x10000*(c+1) + 0x101*s + subset):null;
 				}
 				samples[s] = values;
 			}
@@ -337,13 +338,13 @@ public class API_00056_VerisenseHubPpgParsing {
 	public void test006_blueIgnored() throws IOException {
 		VerisenseDevice device = setupStoredDevice(FW_2_2_0, GREEN | BLUE, 0);
 		assertEquals(3, device.getSensorMax86176().getBytesPerSampleInBlock());
-		DataBlockDetails dataBlockDetails = parseStoredBlock(device, countedBlock(0x000100, sample(0x123456, null, null)));
-		assertSamples(dataBlockDetails, sample(0x123456, null, null));
+		DataBlockDetails dataBlockDetails = parseStoredBlock(device, countedBlock(0x000100, sample(0x012345, null, null)));
+		assertSamples(dataBlockDetails, sample(0x012345, null, null));
 
 		// Blue alone, or nothing: there can be no hub PPG block from FW 2.02.000
 		for(int enables:new int[] {BLUE, 0}) {
 			VerisenseDevice blueOnly = setupStoredDevice(FW_2_2_0, enables, 0);
-			assertParseRefused(blueOnly, countedBlock(0x000100, sample(0x123456, null, null)), "none of the green, IR and red");
+			assertParseRefused(blueOnly, countedBlock(0x000100, sample(0x012345, null, null)), "none of the green, IR and red");
 		}
 	}
 
@@ -428,11 +429,13 @@ public class API_00056_VerisenseHubPpgParsing {
 	public void test010_countedStreamFrame() throws IOException {
 		VerisenseDevice device = setupStreamingDevice(FW_2_2_0, IR | RED, 0);
 		DataBlockDetails dataBlockDetails = parseStreamFrame(device, streamFrame(countedBlock(0x000100,
-				sample(null, 0x000102, 0x1FFFFF),
-				sample(null, 0x000304, 0x100000))));
+				sample(null, 0x000102, 0x012345),
+				sample(null, 0x000304, -0x000123))));
 		assertSamples(dataBlockDetails,
-				sample(null, 0x000102, 0x1FFFFF),
-				sample(null, 0x000304, 0x100000));
+				sample(null, 0x000102, 0x012345),
+				sample(null, 0x000304, -0x000123));
+		assertNull(device.getHubPpgColumnsWarning());
+		assertFalse(device.hasWarnedHubPpgColumns());
 	}
 
 	/**
@@ -443,14 +446,16 @@ public class API_00056_VerisenseHubPpgParsing {
 	@Test
 	public void test011_uncountedStreamFrame() throws IOException {
 		VerisenseDevice device = setupStreamingDevice(FW_2_1_5, GREEN, 2);
+		// Values as that firmware recorded them, decoded unsigned as before DEV-1619:
+		// 0xB7FFFF is its overflow code, 0x16xxxx the IR-PD2 word with its FIFO tag
 		DataBlockDetails dataBlockDetails = parseStreamFrame(device, streamFrame(uncountedBlock(0x000100,
-				sample(0x000001, 0x000002, 0x1A0003),
-				sample(0x000004, 0x000005, 0x1A0006))));
+				sample(0xB7FFFF, 0x000002, 0x16A5A5),
+				sample(0x000004, 0xFFFFFF, 0x1A0006))));
 		assertEquals(18, dataBlockDetails.getQtySensorDataBytesInDatablockRaw());
 		assertEquals(25.0, dataBlockDetails.getSamplingRate(), 0.0);
 		assertSamples(dataBlockDetails,
-				sample(0x000001, 0x000002, 0x1A0003),
-				sample(0x000004, 0x000005, 0x1A0006));
+				sample(0xB7FFFF, 0x000002, 0x16A5A5),
+				sample(0x000004, 0xFFFFFF, 0x1A0006));
 
 		assertTrue(device.isSensorEnabled(Verisense.SENSOR_ID.MAX86XXX_PPG_RED));
 		assertTrue(device.isSensorEnabled(Verisense.SENSOR_ID.MAX86XXX_PPG_IR));
@@ -497,11 +502,11 @@ public class API_00056_VerisenseHubPpgParsing {
 		// 12:00:00.50 UTC and samples 0..18 fall before midday.
 		Integer[][] samplesA = new Integer[32][];
 		for(int s=0;s<samplesA.length;s++) {
-			samplesA[s] = sample(0x100000 + s, null, 0x1A0000 + s);
+			samplesA[s] = sample(0x010000 + s, null, -0x010000 - s);
 		}
 		long ticksA = 16384;	// 0.5 s into minute 1
 		// Block B: 2 samples, the next two at 25 Hz
-		Integer[][] samplesB = {sample(0x200001, null, 0x2A0001), sample(0x200002, null, 0x2A0002)};
+		Integer[][] samplesB = {sample(0x020001, null, -0x020001), sample(0x020002, null, -0x020002)};
 		long ticksB = 16384 + 2*1311; // + ~80 ms
 
 		ByteArrayOutputStream payload = new ByteArrayOutputStream();
@@ -533,6 +538,76 @@ public class API_00056_VerisenseHubPpgParsing {
 		assertSamples(secondHalf, expectedSecond);
 
 		assertSamples(blocks.get(2), samplesB);
+	}
+
+	// ------------------------------------------------------------------------
+	// Values (DEV-1619)
+	// ------------------------------------------------------------------------
+
+	/** From FW 2.02.000 each value is a signed 24-bit little-endian integer: the spec's three vectors */
+	@Test
+	public void test016_signedValuesFromFw2_2_0() throws IOException {
+		byte[] block = {
+				4, 0x00, 0x01, 0x00,		// sensor ID, end ticks
+				1,							// count
+				(byte) 0xFF, (byte) 0xFF, (byte) 0xFF,	// green: -1
+				(byte) 0xFF, (byte) 0xFF, (byte) 0x07,	// IR: 524287, full scale
+				(byte) 0x00, (byte) 0x00, (byte) 0xF8};	// red: -524288
+		VerisenseDevice stored = setupStoredDevice(FW_2_2_0, GREEN | IR | RED, 0);
+		assertSamples(parseStoredBlock(stored, block), sample(-1, 524287, -524288));
+
+		VerisenseDevice streaming = setupStreamingDevice(FW_2_2_0, GREEN | IR | RED, 0);
+		assertSamples(parseStreamFrame(streaming, streamFrame(block)), sample(-1, 524287, -524288));
+	}
+
+	/** Overflow from FW 2.02.000 reads full scale, 0x07FFFF, at either rate */
+	@Test
+	public void test017_overflowReadsFullScale() throws IOException {
+		for(int ppgSr:new int[] {0, 2}) {
+			VerisenseDevice device = setupStreamingDevice(FW_2_2_0, GREEN, ppgSr);
+			DataBlockDetails dataBlockDetails = parseStreamFrame(device, streamFrame(countedBlock(0x000100,
+					sample(0x07FFFF, null, null), sample(0x07FFFF, null, null), sample(0x000010, null, null))));
+			assertSamples(dataBlockDetails,
+					sample(524287, null, null), sample(524287, null, null), sample(16, null, null));
+		}
+	}
+
+	/**
+	 * Before FW 2.02.000 the values stay as they were (test011), but the columns
+	 * are not what they say, so the device warns, once, when it first decodes
+	 * one of those blocks.
+	 */
+	@Test
+	public void test018_warnOnceBeforeFw2_2_0() throws IOException {
+		VerisenseDevice device = setupStreamingDevice(FW_2_1_5, GREEN | IR | RED, 0);
+		assertNotNull(device.getHubPpgColumnsWarning());
+		assertTrue(device.getHubPpgColumnsWarning().contains("DEV-1619"));
+		assertFalse("warns when a block is decoded, not before", device.hasWarnedHubPpgColumns());
+
+		PrintStream originalOut = System.out;
+		ByteArrayOutputStream captured = new ByteArrayOutputStream();
+		System.setOut(new PrintStream(captured, true));
+		try {
+			parseStreamFrame(device, streamFrame(uncountedBlock(0x000100, sample(1, 2, 3))));
+			parseStreamFrame(device, streamFrame(uncountedBlock(0x000200, sample(4, 5, 6))));
+		} finally {
+			System.setOut(originalOut);
+		}
+		assertTrue(device.hasWarnedHubPpgColumns());
+		String output = captured.toString();
+		int firstIndex = output.indexOf(SensorMAX86176.WARNING_COLUMNS_BEFORE_FW_2_02_000);
+		assertTrue(output, firstIndex>=0);
+		assertEquals("printed once per device", -1, output.indexOf(SensorMAX86176.WARNING_COLUMNS_BEFORE_FW_2_02_000, firstIndex+1));
+
+		// A stored file of that firmware is refused (DEV-1193), so there is nothing to warn about
+		VerisenseDevice stored = setupStoredDevice(FW_2_1_5, GREEN | IR | RED, 0);
+		assertParseRefused(stored, uncountedBlock(0x000100, sample(1, 2, 3)), "DEV-1193");
+		assertFalse(stored.hasWarnedHubPpgColumns());
+
+		// From FW 2.02.000 the columns are true green, IR and red
+		assertNull(setupStoredDevice(FW_2_2_0, GREEN, 0).getHubPpgColumnsWarning());
+		// and a first-generation Pulse+ has no hub at all
+		assertNull(setupStoredDevice(new int[] {1, 2, 88}, 8, GREEN, 0).getHubPpgColumnsWarning());
 	}
 
 	/** Footer for payload design v10+: RWC minutes/ticks, temperature, battery, uC minutes/ticks */
