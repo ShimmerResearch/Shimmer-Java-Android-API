@@ -102,6 +102,7 @@ import com.shimmerresearch.comms.radioProtocol.MemReadDetails;
 import com.shimmerresearch.comms.radioProtocol.ShimmerLiteProtocolInstructionSet.LiteProtocolInstructionSet.InstructionsSet;
 import com.shimmerresearch.comms.wiredProtocol.AbstractCommsProtocolWired;
 import com.shimmerresearch.comms.wiredProtocol.ShimmerCrc;
+import com.shimmerresearch.driver.CallbackObject;
 import com.shimmerresearch.driver.Configuration;
 import com.shimmerresearch.driver.Configuration.CHANNEL_UNITS;
 import com.shimmerresearch.driver.Configuration.COMMUNICATION_TYPE;
@@ -586,6 +587,19 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	public static final int NOTIFICATION_SHIMMER_START_STREAMING = 1;
 	public static final int NOTIFICATION_SHIMMER_STATE_CHANGE = 3;
 	public static final int NOTIFICATION_SHIMMER_STOP_STREAMING = 0; //<--????
+	/**
+	 * DEV-1525: sent once per connection, as a MSG_IDENTIFIER_NOTIFICATION_MESSAGE, when the
+	 * Shimmer3's low-noise accel still has the pre-2025 default calibration (offset 2253,
+	 * sensitivity 92). The text to show is SensorKionixAccel.STALE_LN_ACCEL_DEFAULT_WARNING;
+	 * see ShimmerObject.isLnAccelCalibrationStaleDefault().
+	 */
+	public static final int NOTIFICATION_SHIMMER_LN_ACCEL_STALE_DEFAULT_CALIBRATION = 4;
+
+	@Override
+	protected void onLnAccelCalibrationStaleDefault() {
+		CallbackObject callBackObject = new CallbackObject(NOTIFICATION_SHIMMER_LN_ACCEL_STALE_DEFAULT_CALIBRATION, getMacId(), getComPort());
+		sendCallBackMsg(MSG_IDENTIFIER_NOTIFICATION_MESSAGE, callBackObject);
+	}
 
 
 	public ShimmerBluetooth() {
@@ -2368,6 +2382,7 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 						//Update calibration dump when all bytes received.
 						if(currentEndAddress>=memReadDetails.mEndMemAddress){
 							calibByteDumpParse(mMemBuffer, CALIB_READ_SOURCE.RADIO_DUMP);
+							warnIfLnAccelCalibrationStaleDefault(); // DEV-1525
 							clearMemReadBuffer(GET_CALIB_DUMP_COMMAND);
 						}
 					}
@@ -3173,6 +3188,7 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		//InstructionsThread instructionsThread = new InstructionsThread();
 		//instructionsThread.start();
 		clearShimmerVersionObjectAndCreateSensorMaps();
+		resetLnAccelCalibrationStaleDefaultWarning();
 		resetCurrentCrcMode();
 		
 		stopTimerReadStatus();
