@@ -2775,6 +2775,11 @@ public class Configuration {
 			
 			public static final List<ShimmerVerObject> listOfCompatibleVersionInfoMAX86916 = Arrays.asList(
 					svoVerisenseDevBrd, svoVerisensePpg1, svoVerisensePulsePlus);
+
+			// Second-generation Pulse+ (SR68-9/10) hub PPG. The runtime minor-rev gating
+			// is VerisenseDevice.isHubPpgHardware().
+			public static final List<ShimmerVerObject> listOfCompatibleVersionInfoMAX86176 = Arrays.asList(
+					svoVerisensePulsePlus);
 			
 			public static final List<ShimmerVerObject> listOfCompatibleVersionInfoVbatt = Arrays.asList(
 					svoVerisenseDevBrd, svoVerisenseImu, svoVerisensePpg0, svoVerisensePpg1, svoVerisenseGsrPlus, svoVerisensePulsePlus);

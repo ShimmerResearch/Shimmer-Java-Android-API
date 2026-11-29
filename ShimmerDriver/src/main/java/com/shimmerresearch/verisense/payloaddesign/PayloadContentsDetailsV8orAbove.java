@@ -496,13 +496,14 @@ public class PayloadContentsDetailsV8orAbove extends PayloadContentsDetails {
 				// valid measure (its raw length includes tag/mag/timestamp entries that a
 				// dataPacketSize*sampleCount recomputation cannot reproduce).
 				if(dataBlockDetails.isFirstPartOfSplitDataBlock() || dataBlockDetails.isSecondPartOfSplitDataBlock()) {
-					if(dataBlockDetails.datablockSensorId==DATABLOCK_SENSOR_ID.LSM6DSV) {
+					if(isSplitBlockParsedWhole(dataBlockDetails)) {
 						// A split tagged-FIFO block cannot be byte-walked from recomputed
 						// sample counts (the raw layout interleaves tag/mag/timestamp
-						// entries). Instead BOTH halves are handed the same raw block bytes
-						// and the LSM6DSV entry parser selects each half's aligned-sample
-						// range - so the first half advances by nothing and the second half
-						// advances by the raw on-disk size, keeping subsequent blocks aligned.
+						// entries), nor can a hub PPG block (its count byte comes first).
+						// Instead BOTH halves are handed the same raw block bytes and the
+						// block's parser selects each half's sample range - so the first
+						// half advances by nothing and the second half advances by the raw
+						// on-disk size, keeping subsequent blocks aligned.
 						if(dataBlockDetails.isSecondPartOfSplitDataBlock()) {
 							currentByteIndex += dataBlockDetails.getQtySensorDataBytesInDatablockRaw();
 						}
@@ -521,6 +522,18 @@ public class PayloadContentsDetailsV8orAbove extends PayloadContentsDetails {
 			}
 		}
 		
+	}
+
+	/**
+	 * Blocks whose parser picks each midday/midnight split half's samples out of
+	 * the whole raw block, because the halves' bytes cannot be found by
+	 * multiplying out sample counts: the LSM6DSV tagged FIFO, and Pulse+ hub PPG
+	 * (a sample count before the samples from FW 2.02.000). See
+	 * VerisenseDevice.parseDataBlockData.
+	 */
+	static boolean isSplitBlockParsedWhole(DataBlockDetails dataBlockDetails) {
+		return dataBlockDetails.datablockSensorId==DATABLOCK_SENSOR_ID.LSM6DSV
+				|| dataBlockDetails.listOfSensorClassKeys.contains(SENSORS.MAX86176);
 	}
 
 	public static List<SENSORS> getListOfSensorsNotInNewPayload(TreeMap<SENSORS, List<DataSegmentDetails>> previousMapOfDataBlocks,

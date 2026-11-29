@@ -296,7 +296,12 @@ public class SensorMAX86916 extends SensorMAX86XXX {
 
 	
 	public SensorMAX86916(VerisenseDevice verisenseDevice) {
-		super(SENSORS.MAX86916, verisenseDevice);
+		this(SENSORS.MAX86916, verisenseDevice);
+	}
+
+	/** For {@link SensorMAX86176}, which keeps this class's configuration fields */
+	protected SensorMAX86916(SENSORS sensorClassKey, VerisenseDevice verisenseDevice) {
+		super(sensorClassKey, verisenseDevice);
 	}
 
 	@Override
