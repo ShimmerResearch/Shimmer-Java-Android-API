@@ -22,6 +22,7 @@ import com.shimmerresearch.driver.Configuration;
 import com.shimmerresearch.driver.FormatCluster;
 import com.shimmerresearch.driver.ObjectCluster;
 import com.shimmerresearch.driver.ShimmerDevice;
+import com.shimmerresearch.driver.ShimmerObject;
 import com.shimmerresearch.driverUtilities.ChannelDetails;
 import com.shimmerresearch.driverUtilities.SensorDetails;
 import com.shimmerresearch.driverUtilities.SensorDetailsRef;
@@ -223,6 +224,11 @@ public abstract class SensorKionixAccel extends AbstractSensor{
 			byte[] bufferCalibrationParameters = new byte[configByteLayoutCast.lengthGeneralCalibrationBytes];
 			System.arraycopy(configBytes, configByteLayoutCast.idxAnalogAccelCalibration, bufferCalibrationParameters, 0 , configByteLayoutCast.lengthGeneralCalibrationBytes);
 			parseCalibParamFromPacketAccelAnalog(bufferCalibrationParameters, CALIB_READ_SOURCE.INFOMEM);
+
+			// DEV-1525: InfoMem read from a connected unit. Bytes parsed offline (a clone, a saved configuration) say nothing about a unit.
+			if (shimmerDevice.isConnected() && shimmerDevice instanceof ShimmerObject){
+				((ShimmerObject) shimmerDevice).warnIfLnAccelCalibrationStaleDefault();
+			}
 		}
 	}
 
@@ -402,5 +408,104 @@ public abstract class SensorKionixAccel extends AbstractSensor{
 	public void updateIsUsingDefaultLNAccelParam() {
 		mIsUsingDefaultLNAccelParam = getCurrentCalibDetailsAccelLn().isUsingDefaultParameters();
 	}
+
+	//--------- DEV-1525: the pre-2025 KXTC9-2050 default record start --------------
+
+	/**
+	 * The offset LogAndStream before DEV-4 (log-and-stream-common 8dce5c2, Feb
+	 * 2025) wrote into a new-IMU Shimmer3's own low-noise accel calibration
+	 * record, per axis: the KXTC9-2050's figure at 3.3 V. Every Shimmer3 runs
+	 * the part from the 3.0 V rail that is also the ADC's reference, where it
+	 * reads 2047 at zero g and 83 counts per m/s2, so a unit first set up then
+	 * reads gravity about 17 % high (DEV-1521).
+	 */
+	public static final int STALE_KXTC9_DEFAULT_OFFSET = 2253;
+	/** The sensitivity the same firmware wrote, per axis. See {@link #STALE_KXTC9_DEFAULT_OFFSET}. */
+	public static final int STALE_KXTC9_DEFAULT_SENSITIVITY = 92;
+	/** What the driver says, once per connection or SD file, when it finds that record (DEV-1525). */
+	public static final String STALE_LN_ACCEL_DEFAULT_WARNING =
+			"This sensor's low-noise accelerometer still has the pre-2025 default calibration "
+			+ "(offset 2253, sensitivity 92), which reads about 17 % high on a Shimmer3. Raw data is "
+			+ "unaffected. Recalibrate the low-noise accelerometer in Consensys to correct it.";
+	/** The Kionix low-noise accel's default alignment, which the stale record carries. */
+	private static final double[][] KIONIX_LN_ACCEL_DEFAULT_ALIGNMENT = {{0,-1,0},{-1,0,0},{0,0,-1}};
+
+	/**
+	 * True when a Shimmer3 low-noise accel calibration is exactly the pre-2025
+	 * KXTC9-2050 default: offset 2253 and sensitivity 92 on every axis, with the
+	 * Kionix default alignment (DEV-1525; the rule was agreed on DEV-1521).
+	 * <p>
+	 * Values alone decide it, with no timestamp or board condition: the firmware
+	 * wrote the record with a zero timestamp, but a host that wrote its own old
+	 * defaults back to a unit stored the same values with a real one, and either
+	 * way they are wrong for the hardware. A real calibration never lands on
+	 * exactly these numbers. The rule is to warn, never to substitute: quietly
+	 * applying 2047/83 instead would change a customer's calibrated output after
+	 * nothing more than an update.
+	 */
+	public static boolean isStaleKxtc9DefaultCalibration(double[][] offsetVector, double[][] sensitivityMatrix, double[][] alignmentMatrix) {
+		if(offsetVector==null || sensitivityMatrix==null || alignmentMatrix==null
+				|| offsetVector.length!=3 || sensitivityMatrix.length!=3 || alignmentMatrix.length!=3) {
+			return false;
+		}
+		for(int i=0;i<3;i++) {
+			if(offsetVector[i]==null || offsetVector[i].length<1 || sensitivityMatrix[i]==null || sensitivityMatrix[i].length!=3
+					|| alignmentMatrix[i]==null || alignmentMatrix[i].length!=3) {
+				return false;
+			}
+			if(offsetVector[i][0]!=STALE_KXTC9_DEFAULT_OFFSET || sensitivityMatrix[i][i]!=STALE_KXTC9_DEFAULT_SENSITIVITY) {
+				return false;
+			}
+			for(int j=0;j<3;j++) {
+				if(alignmentMatrix[i][j]!=KIONIX_LN_ACCEL_DEFAULT_ALIGNMENT[i][j]) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * True when a 21-byte calibration record, as a Shimmer3 stores it (offsets
+	 * then sensitivities as big-endian int16, then the alignment as int8 x100),
+	 * is the stale default. See {@link #isStaleKxtc9DefaultCalibration(double[][], double[][], double[][])}.
+	 */
+	public static boolean isStaleKxtc9DefaultRecord(byte[] calibBytes) {
+		if(calibBytes==null || calibBytes.length<21) {
+			return false;
+		}
+		double[][] offset = new double[3][1];
+		double[][] sensitivity = new double[3][3];
+		double[][] alignment = new double[3][3];
+		for(int i=0;i<3;i++) {
+			offset[i][0] = (short) (((calibBytes[2*i]&0xFF)<<8) | (calibBytes[2*i+1]&0xFF));
+			sensitivity[i][i] = (short) (((calibBytes[6+2*i]&0xFF)<<8) | (calibBytes[7+2*i]&0xFF));
+			for(int j=0;j<3;j++) {
+				alignment[i][j] = calibBytes[12+3*i+j]/100.0;
+			}
+		}
+		return isStaleKxtc9DefaultCalibration(offset, sensitivity, alignment);
+	}
+
+	/**
+	 * True when the low-noise accel calibration in force is the stale default
+	 * record, read from the unit (Bluetooth, InfoMem or SD header). The record is
+	 * kept in force; this only says the unit needs recalibrating.
+	 * <p>
+	 * The bytes adopted from the unit decide it, as well as the values in force.
+	 * Until DEV-1521 (#357) the driver's own KXTC9-2050 default is 2253/92 too,
+	 * and a blank record leaves that default in force: that is the driver's
+	 * value, not the unit's record, so it is not flagged.
+	 */
+	public boolean isLnAccelCalibrationStaleDefault() {
+		CalibDetailsKinematic calibDetails = getCurrentCalibDetailsAccelLn();
+		if(calibDetails==null || !calibDetails.isCurrentValuesSet()) {
+			return false;
+		}
+		return isStaleKxtc9DefaultRecord(calibDetails.mCalRawParamsFromShimmer)
+				&& isStaleKxtc9DefaultCalibration(calibDetails.getValidOffsetVector(), calibDetails.getValidSensitivityMatrix(), calibDetails.getValidAlignmentMatrix());
+	}
+
+	//--------- DEV-1525: the pre-2025 KXTC9-2050 default record end --------------
 
 }
