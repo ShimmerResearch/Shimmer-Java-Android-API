@@ -180,6 +180,11 @@ public class NeuroLynQStorageProtocol {
 				ReadEnd end = NeuroLynQStorageCodec.parseReadEnd(p.getPayload());
 				// A READ this host stopped waiting for, which may have asked for this offset too
 				if (!isEndOf(end, handle, file, offset)) {
+					// Every frame before it was that READ's: the node ends a burst before it
+					// answers the next request. Its frames past what this window has - the
+					// ones read between the two windows went nowhere - are no gap in this
+					// READ's burst, which starts after it at this window's offset
+					gap = false;
 					continue;
 				}
 				w.end = end;

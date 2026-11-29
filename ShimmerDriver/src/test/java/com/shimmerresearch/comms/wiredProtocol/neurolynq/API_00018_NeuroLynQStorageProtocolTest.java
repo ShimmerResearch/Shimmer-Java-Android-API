@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.zip.CRC32;
 
 import org.junit.After;
 import org.junit.Before;
@@ -19,6 +20,11 @@ import org.junit.Test;
 import com.shimmerresearch.comms.wiredProtocol.CommsProtocolWiredShimmerViaDock;
 import com.shimmerresearch.comms.wiredProtocol.DockException;
 import com.shimmerresearch.comms.wiredProtocol.ErrorCodesWiredProtocol;
+import com.shimmerresearch.comms.wiredProtocol.ShimmerCrc;
+import com.shimmerresearch.comms.wiredProtocol.UartComponentPropertyDetails;
+import com.shimmerresearch.comms.wiredProtocol.UartPacketDetails.UART_COMPONENT_AND_PROPERTY;
+import com.shimmerresearch.comms.wiredProtocol.UartPacketDetails.UART_PACKET_CMD;
+import com.shimmerresearch.comms.wiredProtocol.UartRxPacketObject;
 import com.shimmerresearch.comms.wiredProtocol.neurolynq.NeuroLynQStorageCodec.ERASE_SCOPE;
 import com.shimmerresearch.comms.wiredProtocol.neurolynq.NeuroLynQStorageCodec.FORMAT_MODE;
 import com.shimmerresearch.comms.wiredProtocol.neurolynq.NeuroLynQStorageCodec.FileEntry;
@@ -353,6 +359,110 @@ public class API_00018_NeuroLynQStorageProtocolTest {
 			fail("no exception");
 		} catch (DockException de) {
 			assertFalse(NeuroLynQStorageProtocol.isStorageAbsent(de));
+		}
+	}
+
+	/**
+	 * A window the host gave up on at its budget leaves the node still sending. The frames
+	 * read between two windows go nowhere, and the next of that burst's frames reach the new
+	 * window ahead of the node's END ABORTED for it, past what the host has. They are not a
+	 * gap in the new READ's burst, which comes only after that END. Taken as one, every frame
+	 * of the new burst was dropped, so on a link too slow for each window's budget every
+	 * window after the first read nothing, and the file failed with "nothing at ... in 6 tries".
+	 */
+	@Test
+	public void framesOfAnAbandonedBurstAheadOfItsEndAreNotAGapInTheNextWindow() throws Exception {
+		SlowLinkWired wired = new SlowLinkWired(mNode, FILE_C, 6, 0, 40);
+		NeuroLynQStorageProtocol storage = new NeuroLynQStorageProtocol(wired);
+		assertArrayEquals(FILE_C, storage.readFile(6, 0, FILE_C.length, null));
+		assertTrue("every window but the last was cut at its budget", wired.windows > 2);
+	}
+
+	/**
+	 * A link that never finishes a window inside its budget, as a slow one does on real
+	 * hardware: each burst stops after {@code framesPerWindow} frames with the node still
+	 * sending; two of its frames are lost between windows (read while no window waited), and
+	 * the next two come at the start of the next window, then END ABORTED, then the new burst.
+	 */
+	private static final class SlowLinkWired extends CommsProtocolWiredShimmerViaDock {
+		private final byte[] mBytes;
+		private final int mHandle;
+		private final int mFile;
+		private final int mFramesPerWindow;
+		private long mAbandonedAt = -1;
+		private long mAbandonedReqOffset;
+		int windows = 0;
+
+		SlowLinkWired(SimulatedNeuroLynQNodeSerialPort port, byte[] bytes, int handle, int file, int framesPerWindow) {
+			super("SIM", "Verisense.01.01", port);
+			mBytes = bytes;
+			mHandle = handle;
+			mFile = file;
+			mFramesPerWindow = framesPerWindow;
+		}
+
+		@Override
+		public ReadBurst readBurst(UartComponentPropertyDetails request, byte[] payload, byte endProperty,
+				BurstEnd isEnd, long stallMs, long totalMs, int errorCode) {
+			windows++;
+			long[] args = NeuroLynQStorageCodec.parseReadArgs(payload);
+			long offset = args[2];
+			long limit = Math.min(mBytes.length, offset + args[3]);
+			List<UartRxPacketObject> packets = new ArrayList<UartRxPacketObject>();
+			if (mAbandonedAt >= 0) {
+				long at = mAbandonedAt + 2 * NeuroLynQStorageCodec.READ_DATA_MAX;
+				for (int i = 0; i < 2 && at < mBytes.length; i++) {
+					at += addFrame(packets, at, mBytes.length);
+				}
+				packets.add(endFrame(mAbandonedReqOffset, at - mAbandonedReqOffset, NeuroLynQStorageCodec.END_STATUS.ABORTED));
+				mAbandonedAt = -1;
+			}
+			long at = offset;
+			for (int i = 0; i < mFramesPerWindow && at < limit; i++) {
+				at += addFrame(packets, at, limit);
+			}
+			if (at < limit) {
+				mAbandonedAt = at;
+				mAbandonedReqOffset = offset;
+				return new ReadBurst(packets, false, 0);
+			}
+			packets.add(endFrame(offset, limit - offset, NeuroLynQStorageCodec.END_STATUS.OK));
+			return new ReadBurst(packets, true, 0);
+		}
+
+		private int addFrame(List<UartRxPacketObject> packets, long at, long limit) {
+			int n = (int) Math.min(NeuroLynQStorageCodec.READ_DATA_MAX, limit - at);
+			byte[] data = Arrays.copyOfRange(mBytes, (int) at, (int) at + n);
+			packets.add(packet(UART_COMPONENT_AND_PROPERTY.STORAGE.READ.mPropertyByte,
+					NeuroLynQStorageCodec.buildReadFrame(new NeuroLynQStorageCodec.ReadFrame(mHandle, mFile, at, data))));
+			return n;
+		}
+
+		private UartRxPacketObject endFrame(long reqOffset, long bytesSent, int status) {
+			NeuroLynQStorageCodec.ReadEnd end = new NeuroLynQStorageCodec.ReadEnd();
+			end.handle = mHandle;
+			end.file = mFile;
+			end.reqOffset = reqOffset;
+			end.bytesSent = bytesSent;
+			end.fileSize = mBytes.length;
+			CRC32 crc = new CRC32();
+			crc.update(mBytes, (int) reqOffset, (int) bytesSent);
+			end.crc32 = crc.getValue();
+			end.status = status;
+			return packet(UART_COMPONENT_AND_PROPERTY.STORAGE.END.mPropertyByte, NeuroLynQStorageCodec.buildReadEnd(end));
+		}
+
+		private static UartRxPacketObject packet(byte property, byte[] payload) {
+			byte[] frame = new byte[5 + payload.length + 2];
+			frame[0] = '$';
+			frame[1] = UART_PACKET_CMD.DATA_RESPONSE.toCmdByte();
+			frame[2] = (byte) (2 + payload.length);
+			frame[3] = UART_COMPONENT_AND_PROPERTY.STORAGE.READ.mComponentByte;
+			frame[4] = property;
+			System.arraycopy(payload, 0, frame, 5, payload.length);
+			byte[] crc = ShimmerCrc.shimmerUartCrcCalc(frame, 5 + payload.length);
+			System.arraycopy(crc, 0, frame, 5 + payload.length, 2);
+			return new UartRxPacketObject(frame);
 		}
 	}
 
