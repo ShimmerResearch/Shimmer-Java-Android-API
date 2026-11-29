@@ -524,6 +524,31 @@ public class ShimmerVerObject implements Serializable {
 		return false;
 	}
 
+	/**
+	 * As {@link #isSupportedSdDataImport(int)}, and a NeuroLynQ node too: it logs GQ files
+	 * under its own hardware ID, 61 to 68, which only the firmware ID tells apart from a
+	 * stock Verisense's (DEV-1061).
+	 */
+	public static boolean isSupportedSdDataImport(int hwVer, int fwId) {
+		return isSupportedSdDataImport(hwVer) || isVerisenseNeuroLynQ(hwVer, fwId);
+	}
+
+	/**
+	 * Whether the host may try to download logged sessions from the device over its dock
+	 * link, as a NeuroLynQ node's are: it has no SD card, and holds its sessions in NAND
+	 * behind the `$` storage component (verisense-firmware
+	 * docs/VERISENSE_NEUROLYNQ_STORAGE.md section 7). A node whose firmware predates storage
+	 * reports the same version, so this says only that it may: the storage INFO request
+	 * answering BAD_CMD is what says it cannot.
+	 */
+	public boolean isSupportedNodeStorageDownload() {
+		return isSupportedNodeStorageDownload(getHardwareVersion(), getFirmwareIdentifier());
+	}
+
+	public static boolean isSupportedNodeStorageDownload(int hwVer, int fwId) {
+		return isVerisenseNeuroLynQ(hwVer, fwId);
+	}
+
 
 	public boolean isBtMemoryUpdateCommandSupported() {
 //		return isCalibDumpSupported(this);
