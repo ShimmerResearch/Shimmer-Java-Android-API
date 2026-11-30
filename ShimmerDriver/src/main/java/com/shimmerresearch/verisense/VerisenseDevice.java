@@ -69,6 +69,7 @@ import com.shimmerresearch.verisense.sensors.SensorLSM6DSV;
 import com.shimmerresearch.verisense.sensors.SensorMLX90632;
 import com.shimmerresearch.verisense.sensors.SensorVD6283;
 import com.shimmerresearch.verisense.sensors.SensorMAX86150;
+import com.shimmerresearch.verisense.sensors.SensorMAX86176;
 import com.shimmerresearch.verisense.sensors.SensorMAX86916;
 import com.shimmerresearch.verisense.sensors.SensorMAX86XXX;
 import com.shimmerresearch.verisense.sensors.SensorVerisenseClock;
@@ -274,6 +275,20 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		 * value here can only mis-word a warning.
 		 */
 		public static final ShimmerVerObject CCF_GEN2_LIGHT_RATE = new ShimmerVerObject(FW_ID.UNKNOWN, 2, 2, 0);
+		/**
+		 * Pulse+ hub PPG (sensor id 4 on SR68-9/10, the MAX86176 read through the
+		 * MAX32674C hub) changes layout and rate (DEV-1593, DEV-1610):
+		 * <ul>
+		 * <li>the block starts with a one-byte sample count, then carries only the
+		 * ENABLED channels of green, IR and red (3, 6 or 9 bytes a sample), where
+		 * earlier firmware wrote all three with no count;</li>
+		 * <li>the hub runs at 200 Hz when PPG_SR asks for 200 Hz or more, where
+		 * earlier firmware always ran it at 25 Hz.</li>
+		 * </ul>
+		 * Unlike {@link #CCF_GEN2_LIGHT_RATE} this one decides how blocks are read:
+		 * the same bytes parse differently either side of it.
+		 */
+		public static final ShimmerVerObject CCF_GEN2_HUB_PPG_COUNT = new ShimmerVerObject(FW_ID.UNKNOWN, 2, 2, 0);
 	}
 
 	public static class FW_SPECIAL_VERSIONS {
@@ -296,7 +311,7 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		public static final String SENSOR_CONFIG = "Sensor config: ";
 	}
 
-	public static List<SENSORS> LIST_OF_PPG_SENSORS = Arrays.asList(new SENSORS[] {SENSORS.MAX86150, SENSORS.MAX86916});
+	public static List<SENSORS> LIST_OF_PPG_SENSORS = Arrays.asList(new SENSORS[] {SENSORS.MAX86150, SENSORS.MAX86916, SENSORS.MAX86176});
 
 	public enum CHARGER_STATUS_LTC4123 {
 		ERROR("Error", "Zinc-Air battery/reverse polarity detection/ battery temperature out of range/UVCL at the beginning of the charge cycle"),
@@ -751,6 +766,14 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	}
 
 	/**
+	 * Hub PPG blocks carry a sample count and only the enabled channels, and may
+	 * run at 200 Hz. See {@link FW_CHANGES#CCF_GEN2_HUB_PPG_COUNT}.
+	 */
+	public boolean isPayloadDesignV15orAbove() {
+		return PayloadContentsDetails.isPayloadDesignV15orAbove(getShimmerVerObject());
+	}
+
+	/**
 	 * Whether a given Verisense hardware revision is second-generation
 	 * (SR68-9/10, SR61-5/6). Mirrors the TypeScript SDK
 	 * (shimmer-web-sdk: hardwareModels.ts {@code isVerisenseSecondGenerationHardware})
@@ -1142,6 +1165,18 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			sb.append(SENSOR_CONFIG_STRINGS.RESOLUTION);
 			sb.append("16-bit");
 			sb.append("}");
+		} else if(sensorClassKey==AbstractSensor.SENSORS.MAX86176 && isHwPpgAndAnyMaxChEnabled()) {
+			// Second-generation Pulse+ hub PPG: the hub's exposure control sets the LED
+			// currents and the AFE, so the first-generation pulse width, LED amplitude,
+			// averaging and ADC range in the header say nothing about this data.
+			SensorMAX86176 sensorMax86176 = getSensorMax86176();
+			sb.append(generateCalcSamplingRateConfigStr(sensorClassKey, sensorMax86176.getSamplingRateFreq(), calculatedSamplingRate));
+			sb.append("Channels = ");
+			sb.append(sensorMax86176.getEnabledChannelsString());
+			sb.append("; ");
+			sb.append(SENSOR_CONFIG_STRINGS.RESOLUTION);
+			sb.append("24-bit");
+			sb.append("}");
 		} else if(LIST_OF_PPG_SENSORS.contains(sensorClassKey) && isHwPpgAndAnyMaxChEnabled()) {
 			AbstractSensor abstractSensor = getAbstractSensorPpg();
 			if(abstractSensor!=null) {
@@ -1368,6 +1403,17 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		return (hwId==HW_ID.VERISENSE_DEV_BRD || hwId==HW_ID.VERISENSE_PPG || hwId==HW_ID.VERISENSE_PULSE_PLUS);
 	}
 
+	/**
+	 * Whether this unit's PPG is the second-generation Pulse+ one (SR68-9/10): a
+	 * MAX86176 reached only through the MAX32674C hub, whose id-4 blocks have
+	 * their own layout (see {@link SensorMAX86176}). First-generation Pulse+
+	 * units (SR68 up to rev 8) keep the MAX86916.
+	 */
+	public boolean isHubPpgHardware() {
+		int hwId = getHardwareVersion();
+		return hwId==HW_ID.VERISENSE_PULSE_PLUS && isSecondGenerationHardware(hwId, getExpansionBoardRev());
+	}
+
 	public boolean doesHwSupportUsb() {
 		int hwId = getHardwareVersion();
 		return (hwId!=HW_ID.VERISENSE_GSR_PLUS);
@@ -1459,6 +1505,8 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			if((hwId==HW_ID.VERISENSE_DEV_BRD || hwId==HW_ID.VERISENSE_PPG)
 					&& (expansionBoardRev == -1 || expansionBoardRev == 0)) {
 				addSensorClass(SENSORS.MAX86150, new SensorMAX86150(this));
+			} else if(isHubPpgHardware()) {
+				addSensorClass(SENSORS.MAX86176, new SensorMAX86176(this));
 			} else {
 				addSensorClass(SENSORS.MAX86916, new SensorMAX86916(this));
 			}
@@ -1482,6 +1530,12 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		SensorDetails sensorDetailTimestamp = getSensorDetails(Configuration.Verisense.SENSOR_ID.VERISENSE_TIMESTAMP);
 		if(sensorDetailTimestamp!=null){
 			sensorDetailTimestamp.setIsEnabled(true);
+		}
+
+		// Before FW 2.02.000 the Pulse+ hub recorded every PPG channel whenever any was enabled
+		SensorMAX86176 sensorMax86176 = getSensorMax86176();
+		if(sensorMax86176!=null) {
+			sensorMax86176.handleSpecCasesAfterSensorMapUpdateFromEnabledSensors();
 		}
 	}
 
@@ -1948,14 +2002,60 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 
 	public long endTimeMinutes = 0;
 	public long endTimeTicksLatest = -1;
-	
+
+	/** Whether {@link #getHubPpgColumnsWarning()} has been printed for this device */
+	private boolean hasWarnedHubPpgColumns = false;
+
+	/**
+	 * @return the DEV-1619 warning when this device's hub PPG columns are not what
+	 *         their names say (a Pulse+ on firmware earlier than 2.02.000), else null
+	 * @see SensorMAX86176#WARNING_COLUMNS_BEFORE_FW_2_02_000
+	 */
+	public String getHubPpgColumnsWarning() {
+		SensorMAX86176 sensorMax86176 = getSensorMax86176();
+		if(sensorMax86176!=null && !sensorMax86176.isSampleCountInBlock()) {
+			return SensorMAX86176.WARNING_COLUMNS_BEFORE_FW_2_02_000;
+		}
+		return null;
+	}
+
+	/** @return true once {@link #getHubPpgColumnsWarning()} has been printed for this device */
+	public boolean hasWarnedHubPpgColumns() {
+		return hasWarnedHubPpgColumns;
+	}
+
+	/**
+	 * Print {@link #getHubPpgColumnsWarning()} the first time this device decodes
+	 * a hub PPG block it applies to. Printed whatever the verbose mode, as the
+	 * light-rate warning in UtilCsvSplitting is: it is about the data, not a debug
+	 * trace.
+	 */
+	private void warnOnceIfHubPpgColumnsMislabelled() {
+		if(hasWarnedHubPpgColumns) {
+			return;
+		}
+		String warning = getHubPpgColumnsWarning();
+		if(warning!=null) {
+			hasWarnedHubPpgColumns = true;
+			System.out.println("WARNING!!! " + getUniqueId() + ", firmware " + getFirmwareVersionParsed() + ": " + warning);
+		}
+	}
+
+	/** The CRC that ends every streamed data-block frame (sensor ID, end ticks, data, CRC) */
+	public static final int STREAM_FRAME_CRC_BYTES = 2;
+	/** Passed for a data block's length when nothing says what it is, as in a stored payload */
+	public static final int BLOCK_DATA_LENGTH_UNKNOWN = -1;
+
 	/** Used during real-time streaming
-	 * @param byteBuffer
+	 * @param byteBuffer one streamed frame: sensor ID, end ticks, data and CRC
 	 * @return
 	 * @throws IOException
 	 */
 	public DataBlockDetails parseDataBlockMetaData(byte[] byteBuffer, long pcTimestampMs) throws IOException {
-		DataBlockDetails dataBlockDetails = parseDataBlockMetaData(byteBuffer, 0, 0, 0, 0);
+		// A stream frame is one data block followed by a CRC, so its length gives the
+		// block's, which a block without a sample count needs.
+		int blockDataLength = byteBuffer.length - BYTE_COUNT.PAYLOAD_CONTENTS_GEN8_SENSOR_ID - BYTE_COUNT.PAYLOAD_CONTENTS_RTC_BYTES_TICKS - STREAM_FRAME_CRC_BYTES;
+		DataBlockDetails dataBlockDetails = parseDataBlockMetaData(byteBuffer, 0, 0, 0, 0, blockDataLength);
 		
 		// Streaming data block only contains microcontroller ticks value so we need to track the minutes in SW
 		long endTimeTicksCurrent = dataBlockDetails.getTimeDetailsUcClock().getEndTimeTicks();
@@ -1977,6 +2077,16 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	}
 
 	public DataBlockDetails parseDataBlockMetaData(byte[] byteBuffer, int dataBlockStartByteIndexInPayload, int dataBlockStartByteIndexInFile, int dataBlockIndexInPayload, int payloadIndex) throws IOException {
+		return parseDataBlockMetaData(byteBuffer, dataBlockStartByteIndexInPayload, dataBlockStartByteIndexInFile, dataBlockIndexInPayload, payloadIndex, BLOCK_DATA_LENGTH_UNKNOWN);
+	}
+
+	/**
+	 * @param blockDataLength the bytes after the block's sensor ID and end ticks,
+	 *            when something outside the block says (a stream frame's length), or
+	 *            {@link #BLOCK_DATA_LENGTH_UNKNOWN}. Only a block that carries no
+	 *            size of its own needs it: Pulse+ hub PPG before FW 2.02.000.
+	 */
+	public DataBlockDetails parseDataBlockMetaData(byte[] byteBuffer, int dataBlockStartByteIndexInPayload, int dataBlockStartByteIndexInFile, int dataBlockIndexInPayload, int payloadIndex, int blockDataLength) throws IOException {
 		int sensorId = byteBuffer[dataBlockStartByteIndexInPayload];
 		
 		int ticksByteIndex = dataBlockStartByteIndexInPayload + BYTE_COUNT.PAYLOAD_CONTENTS_GEN8_SENSOR_ID;
@@ -2007,19 +2117,27 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 					rwcEndTimeTicks, isPayloadDesignV11orAbove());
 
 			SENSORS firstSensorClasskey = dataBlockDetails.listOfSensorClassKeys.get(0);
-			int qtySensorDataBytesInDatablock;
-			int lsm6dsvNumEntries = 0;
-			if(datablockSensorId == DATABLOCK_SENSOR_ID.LSM6DSV) {
-				// Variable-length tagged FIFO: [2-byte NUM_SAMPLES][N x 7-byte entries].
-				int numSamplesIndex = dataBlockStartByteIndexInPayload + BYTE_COUNT.PAYLOAD_CONTENTS_GEN8_SENSOR_ID + BYTE_COUNT.PAYLOAD_CONTENTS_RTC_BYTES_TICKS;
-				lsm6dsvNumEntries = (byteBuffer[numSamplesIndex] & 0xFF) | ((byteBuffer[numSamplesIndex+1] & 0xFF) << 8);
-				qtySensorDataBytesInDatablock = 2 + lsm6dsvNumEntries * 7;
-			} else {
-				qtySensorDataBytesInDatablock = calculateFifoBlockSize(firstSensorClasskey);
-			}
 			int dataPacketSize = 0;
 			for(SENSORS sensorClassKey:dataBlockDetails.getListOfSensorClassKeys()) {
 				dataPacketSize += getExpectedDataPacketSize(sensorClassKey);
+			}
+
+			int dataStartIndex = dataBlockStartByteIndexInPayload + BYTE_COUNT.PAYLOAD_CONTENTS_GEN8_SENSOR_ID + BYTE_COUNT.PAYLOAD_CONTENTS_RTC_BYTES_TICKS;
+			int qtySensorDataBytesInDatablock;
+			int lsm6dsvNumEntries = 0;
+			int hubPpgSampleCount = -1;
+			if(datablockSensorId == DATABLOCK_SENSOR_ID.LSM6DSV) {
+				// Variable-length tagged FIFO: [2-byte NUM_SAMPLES][N x 7-byte entries].
+				lsm6dsvNumEntries = (byteBuffer[dataStartIndex] & 0xFF) | ((byteBuffer[dataStartIndex+1] & 0xFF) << 8);
+				qtySensorDataBytesInDatablock = 2 + lsm6dsvNumEntries * 7;
+			} else if(firstSensorClasskey == SENSORS.MAX86176) {
+				String blockLocation = generateDataBlockLocationStr(dataBlockStartByteIndexInFile, payloadIndex, dataBlockIndexInPayload);
+				SensorMAX86176 sensorMax86176 = getSensorMax86176();
+				hubPpgSampleCount = parseHubPpgSampleCount(sensorMax86176, byteBuffer, dataStartIndex, blockDataLength, dataPacketSize, blockLocation);
+				qtySensorDataBytesInDatablock = (sensorMax86176.isSampleCountInBlock()? SensorMAX86176.SAMPLE_COUNT_BYTES:0)
+						+ hubPpgSampleCount * sensorMax86176.getBytesPerSampleInBlock();
+			} else {
+				qtySensorDataBytesInDatablock = calculateFifoBlockSize(firstSensorClasskey);
 			}
 			// All sensors/channels within a single datablock share the same sampling rate so it's ok to pick the first one here
 			double samplingRate = getSamplingRateForSensor(firstSensorClasskey);
@@ -2028,19 +2146,85 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			if(datablockSensorId == DATABLOCK_SENSOR_ID.LSM6DSV) {
 				// sampleCount drives per-sample timing + ojc array sizing; use the aligned
 				// accel (or gyro) stream count, not the raw tagged-entry count.
-				int numSamplesIndex = dataBlockStartByteIndexInPayload + BYTE_COUNT.PAYLOAD_CONTENTS_GEN8_SENSOR_ID + BYTE_COUNT.PAYLOAD_CONTENTS_RTC_BYTES_TICKS;
-				dataBlockDetails.setSampleCount(countLsm6dsvAlignedSamples(byteBuffer, numSamplesIndex + 2, lsm6dsvNumEntries));
+				dataBlockDetails.setSampleCount(countLsm6dsvAlignedSamples(byteBuffer, dataStartIndex + 2, lsm6dsvNumEntries));
+			} else if(hubPpgSampleCount>=0) {
+				// The count byte, or the 9 bytes a sample of every channel takes before FW
+				// 2.02.000, means the block size is not the packet size times the samples
+				dataBlockDetails.setSampleCount(hubPpgSampleCount);
 			}
 		} else {
 			IOException e = new IOException("Error parsing Data Block. SensorID=" + UtilShimmer.intToHexStringFormatted(sensorId, 1, false) + " not supported. "
-					+ "File byte index " + UtilShimmer.intToHexStringFormatted(dataBlockStartByteIndexInFile, 4, true)
-					+ ", Payload index " + payloadIndex
-					+ ", DataBlock index in payload " + dataBlockIndexInPayload
-					+ ". See console report.");
+					+ generateDataBlockLocationStr(dataBlockStartByteIndexInFile, payloadIndex, dataBlockIndexInPayload)
+					+ " See console report.");
 			throw(e);
 		}
 		
 		return dataBlockDetails;
+	}
+
+	private static String generateDataBlockLocationStr(int dataBlockStartByteIndexInFile, int payloadIndex, int dataBlockIndexInPayload) {
+		return "File byte index " + UtilShimmer.intToHexStringFormatted(dataBlockStartByteIndexInFile, 4, true)
+				+ ", Payload index " + payloadIndex
+				+ ", DataBlock index in payload " + dataBlockIndexInPayload
+				+ ".";
+	}
+
+	/**
+	 * How many samples a Pulse+ hub PPG block (sensor ID 4 on second-generation
+	 * hardware) holds, checked against what such a block can hold and against the
+	 * bytes there are. See {@link SensorMAX86176} for the two layouts.
+	 *
+	 * @param dataStartIndex where the block's data starts, after its sensor ID and end ticks
+	 * @param blockDataLength the data's length if known from outside the block, else {@link #BLOCK_DATA_LENGTH_UNKNOWN}
+	 * @param dataPacketSize the bytes a sample's enabled channels make up
+	 * @throws IOException rather than guess at a block it cannot size or that cannot be right
+	 */
+	private int parseHubPpgSampleCount(SensorMAX86176 sensorMax86176, byte[] byteBuffer, int dataStartIndex, int blockDataLength, int dataPacketSize, String blockLocation) throws IOException {
+		String fwVersion = getShimmerVerObject().getFirmwareVersionParsedVersionNumberFilled();
+		if(dataPacketSize==0) {
+			throw new IOException("Hub PPG block (sensor ID 4) on FW " + fwVersion + ", but none of the green, IR and red PPG channels is enabled, "
+					+ "so the firmware should not have recorded one. " + blockLocation);
+		}
+
+		int bytesPerSample = sensorMax86176.getBytesPerSampleInBlock();
+		int sampleCount;
+		int blockBytes;
+		if(sensorMax86176.isSampleCountInBlock()) {
+			sampleCount = byteBuffer[dataStartIndex] & 0xFF;
+			blockBytes = SensorMAX86176.SAMPLE_COUNT_BYTES + sampleCount * bytesPerSample;
+		} else {
+			if(blockDataLength==BLOCK_DATA_LENGTH_UNKNOWN) {
+				// A stored payload says nothing about a block's length, and before FW
+				// 2.02.000 the block itself did not either. Guessing where it ends would
+				// misread it and everything after it.
+				throw new IOException("Hub PPG block (sensor ID 4) from FW " + fwVersion + ", earlier than "
+						+ VerisenseDevice.FW_CHANGES.CCF_GEN2_HUB_PPG_COUNT.getFirmwareVersionParsedVersionNumberFilled()
+						+ ": it has no sample count, so where it ends cannot be found in a stored payload (DEV-1193). "
+						+ "Record hub PPG with FW " + VerisenseDevice.FW_CHANGES.CCF_GEN2_HUB_PPG_COUNT.getFirmwareVersionParsedVersionNumberFilled()
+						+ " or later to parse it from a file. " + blockLocation);
+			}
+			if(blockDataLength<0 || blockDataLength%bytesPerSample!=0) {
+				throw new IOException("Hub PPG block (sensor ID 4) from FW " + fwVersion + " is " + blockDataLength
+						+ " bytes long, which is not a whole number of " + bytesPerSample + "-byte samples. " + blockLocation);
+			}
+			sampleCount = blockDataLength / bytesPerSample;
+			blockBytes = blockDataLength;
+		}
+
+		int maxSamplesPerBlock = sensorMax86176.getMaxSamplesPerBlock();
+		if(sampleCount>maxSamplesPerBlock) {
+			throw new IOException("Hub PPG block (sensor ID 4) from FW " + fwVersion + " holds " + sampleCount + " samples, more than the "
+					+ maxSamplesPerBlock + " a block holds at " + sensorMax86176.getSamplingRateFreq() + " " + CHANNEL_UNITS.FREQUENCY + ". " + blockLocation);
+		}
+		if(dataStartIndex + blockBytes > byteBuffer.length) {
+			throw new IOException("Hub PPG block (sensor ID 4) from FW " + fwVersion + " holds " + sampleCount + " samples of " + bytesPerSample
+					+ " bytes, more than the buffer has left. " + blockLocation);
+		}
+		if(!sensorMax86176.isSampleCountInBlock()) {
+			// About to be decoded, under column names that do not hold (DEV-1619)
+			warnOnceIfHubPpgColumnsMislabelled();
+		}
+		return sampleCount;
 	}
 	
 	public HashMap<DATABLOCK_SENSOR_ID, List<SENSORS>> getMapOfSensorIdsPerDataBlock() {
@@ -2073,6 +2257,10 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			parseDataBlockDataLsm6dsv(dataBlockDetails, byteBuffer, currentByteIndex, commType);
 			return;
 		}
+		if(dataBlockDetails.listOfSensorClassKeys.contains(SENSORS.MAX86176)) {
+			parseDataBlockDataHubPpg(dataBlockDetails, byteBuffer, currentByteIndex, commType);
+			return;
+		}
 
 		double timeMsCurrentSample = dataBlockDetails.getStartTimeRwcMs();
 
@@ -2087,6 +2275,51 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			timeMsCurrentSample += (dataBlockDetails.getTimestampDiffInS() * 1000);
 
 			currentByteIndex += dataBlockDetails.dataPacketSize;
+		}
+	}
+
+	/**
+	 * Parser for a Pulse+ hub PPG block (see {@link SensorMAX86176}): an optional
+	 * sample count, then samples of green, IR and red counts that are rearranged
+	 * into the packet order {@link #buildMsgForSensorList} reads.
+	 * <p>
+	 * Both halves of a block split at midday or midnight are handed the whole
+	 * block, as for the LSM6DSV (see the byte-offset walk in
+	 * PayloadContentsDetailsV8orAbove), since the count byte at its start means
+	 * the halves cannot be found by multiplying out sample counts. Each half
+	 * takes its own samples: the first the earliest, the second the latest.
+	 *
+	 * @param currentByteIndex where the block's data starts, after its sensor ID and end ticks
+	 */
+	private void parseDataBlockDataHubPpg(DataBlockDetails dataBlockDetails, byte[] byteBuffer, int currentByteIndex, COMMUNICATION_TYPE commType) {
+		SensorMAX86176 sensorMax86176 = getSensorMax86176();
+		int bytesPerSample = sensorMax86176.getBytesPerSampleInBlock();
+		int samplesStartIndex = currentByteIndex;
+		int sampleCountFull;
+		if(sensorMax86176.isSampleCountInBlock()) {
+			sampleCountFull = byteBuffer[currentByteIndex] & 0xFF;
+			samplesStartIndex += SensorMAX86176.SAMPLE_COUNT_BYTES;
+		} else {
+			sampleCountFull = dataBlockDetails.getQtySensorDataBytesInDatablockRaw() / bytesPerSample;
+		}
+
+		int sampleFrom = 0;
+		int sampleTo = sampleCountFull;
+		if(dataBlockDetails.isFirstPartOfSplitDataBlock()) {
+			sampleTo = Math.min(dataBlockDetails.getSampleCount(), sampleCountFull);
+		} else if(dataBlockDetails.isSecondPartOfSplitDataBlock()) {
+			sampleFrom = Math.max(0, sampleCountFull - dataBlockDetails.getSampleCount());
+		}
+
+		double timeMsCurrentSample = dataBlockDetails.getStartTimeRwcMs();
+		for(int sampleIndex=sampleFrom;sampleIndex<sampleTo;sampleIndex++) {
+			byte[] packet = sensorMax86176.getSamplePacketFromBlock(byteBuffer, samplesStartIndex + (sampleIndex * bytesPerSample));
+
+			ObjectCluster ojcCurrent = buildMsgForSensorList(packet, commType, dataBlockDetails.listOfSensorClassKeys, timeMsCurrentSample);
+			dataHandler(ojcCurrent);
+			dataBlockDetails.setOjcArrayAtIndex(sampleIndex-sampleFrom, ojcCurrent);
+
+			timeMsCurrentSample += (dataBlockDetails.getTimestampDiffInS() * 1000);
 		}
 	}
 
@@ -2491,6 +2724,19 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		AbstractSensor abstractSensor = getSensorClass(SENSORS.MAX86916);
 		if(abstractSensor!=null && abstractSensor instanceof SensorMAX86916) {
 			return (SensorMAX86916) abstractSensor;
+		}
+		return null;
+	}
+
+	/**
+	 * @return Null if sensor not supported by current hardware (anything but a
+	 *         second-generation Pulse+)
+	 * @see SensorMAX86176
+	 */
+	public SensorMAX86176 getSensorMax86176() {
+		AbstractSensor abstractSensor = getSensorClass(SENSORS.MAX86176);
+		if(abstractSensor!=null && abstractSensor instanceof SensorMAX86176) {
+			return (SensorMAX86176) abstractSensor;
 		}
 		return null;
 	}

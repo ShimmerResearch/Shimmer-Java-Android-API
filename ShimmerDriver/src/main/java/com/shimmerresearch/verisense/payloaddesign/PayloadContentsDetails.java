@@ -289,6 +289,17 @@ public abstract class PayloadContentsDetails implements Serializable {
 	}
 
 	/**
+	 * Pulse+ hub PPG blocks (sensor id 4, second-generation hardware) carry a
+	 * sample count and only the enabled channels, and the hub honours a 200 Hz
+	 * PPG_SR. See {@link VerisenseDevice.FW_CHANGES#CCF_GEN2_HUB_PPG_COUNT}.
+	 * Unlike {@link #isPayloadDesignV14orAbove(ShimmerVerObject)} this does
+	 * decide how blocks are parsed.
+	 */
+	public static boolean isPayloadDesignV15orAbove(ShimmerVerObject svo) {
+		return VerisenseDevice.compareFwVersions(svo, VerisenseDevice.FW_CHANGES.CCF_GEN2_HUB_PPG_COUNT);
+	}
+
+	/**
 	 * This is a similar method to "!isPayloadDesignGen7OrAbove" but has been
 	 * created to make it easy to distinguish in the code sections that control the
 	 * differ CSV output formats.

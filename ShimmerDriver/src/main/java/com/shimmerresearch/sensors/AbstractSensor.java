@@ -72,7 +72,9 @@ public abstract class AbstractSensor implements Serializable{
 		MLX90632("MLX90632"),
 		BMP390("BMP390"),
 		BMP581("BMP581"),
-		SOUND_LEVEL("Sound Level");
+		SOUND_LEVEL("Sound Level"),
+		/** Second-generation Verisense Pulse+ PPG: the MAX86176, read through the MAX32674C hub */
+		MAX86176("MAX86176");
 		
 	    private final String text;
 
