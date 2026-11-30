@@ -179,7 +179,7 @@ public class OperationalConfigPayload extends AbstractPayload implements Seriali
 		 * <ul>
 		 * <li>0: fixed current ({@link #PPG_MA_DEFAULT}), no AGC and no LED-off;</li>
 		 * <li>1: AGC, and green and red turned off in software while off skin. Frames
-		 * continue at 25 Hz; off skin green and red read about 0;</li>
+		 * continue at the configured rate; off skin green and red read about 0;</li>
 		 * <li>2 or 3: AGC, and the MAX86176's own proximity mode. No frames at all
 		 * while off skin, so the id-4 PPG blocks have a gap.</li>
 		 * </ul>
@@ -211,8 +211,10 @@ public class OperationalConfigPayload extends AbstractPayload implements Seriali
 		 * FW 2.02.000, the nRF firmware runs the MAX86176 itself, with the MAX32674C
 		 * hub only as a bridge and no algorithm: it sets the LED currents, runs its
 		 * own AGC and turns the visible LEDs off while off skin, configured by bytes
-		 * 61..66 and 71. The id-4 PPG data is as before, always at 25 Hz whatever
-		 * PPG_SR says, and there is no id-8 algorithm block. The firmware acts on it
+		 * 61..66 and 71. The id-4 PPG data is laid out as before, at the
+		 * first-generation rate PPG_SR (byte 60) / SMP_AVE (byte 59), stepped down to
+		 * at most 200 Hz (SensorMAX86176.calculateFwPpgRateHz()), and there is no
+		 * id-8 algorithm block. The firmware acts on it
 		 * only when at least one of green, IR and red is enabled and
 		 * {@link #ALGO_HUB_EN} is clear: with the algorithm on, the algorithm wins.
 		 * Earlier firmware ignores it. See VerisenseDevice.isPpgFwControlActive().

@@ -60,13 +60,18 @@ import com.shimmerresearch.verisense.payloaddesign.AsmBinaryFileConstants.PAYLOA
  * or more by PPG_SR (bits 4..2 of PPG_MODE_CONFIG2, payload header byte 21 or
  * operational config byte 60). It is NOT the first-generation PPG_SR table:
  * PPG_SR 0 and 1 mean 25 Hz here, and earlier firmware ran the hub at 25 Hz
- * whatever PPG_SR said. Under PPG_FW_CONTROL it is always 25 Hz.
+ * whatever PPG_SR said. Under PPG_FW_CONTROL it is PPG_SR / SMP_AVE instead
+ * ({@link #calculateFwPpgRateHz(int, int)}).
  * <p>
  * <b>Firmware-controlled PPG</b> (DEV-1624,
  * {@link VerisenseDevice#isPpgFwControlActive()}): from FW 2.02.000 the nRF
  * firmware can run the MAX86176 itself, with the hub only as a bridge and no
- * algorithm. The id-4 blocks are laid out as above, at 25 Hz, and there is no
- * id-8 block. A stored payload's header then records each LED's drive at the
+ * algorithm. The id-4 blocks are laid out as above, and there is no id-8
+ * block. The rate is the first-generation PPG's: the rate PPG_SR names divided
+ * by the samples SMP_AVE averages (PPG_FIFO_CONFIG bits 7..5, header byte 22
+ * or operational config byte 59), 1.5625 to 200 Hz. Above 25 Hz a block holds
+ * up to {@link #MAX_SAMPLES_PER_BLOCK_200_HZ} samples, as at the hub's own
+ * 200 Hz. A stored payload's header then records each LED's drive at the
  * moment the payload was packaged, in header bytes 23..27
  * ({@link #getLedDriveMilliampsGreen()} and the like). The AGC may have
  * stepped the drive during the payload.
@@ -89,8 +94,32 @@ public class SensorMAX86176 extends SensorMAX86916 {
 
 	/** The most samples a block holds: firmware NUM_ALGO_PPG_SAMPLES_PER_BLOCK */
 	public static final int MAX_SAMPLES_PER_BLOCK = 32;
-	/** The most samples a 200 Hz block holds: firmware NUM_ALGO_PPG_200HZ_SAMPLES_PER_BLOCK */
+	/**
+	 * The most samples a block holds above 25 Hz: the hub's 200 Hz, or a rate
+	 * above 25 Hz under PPG_FW_CONTROL. Firmware
+	 * NUM_ALGO_PPG_200HZ_SAMPLES_PER_BLOCK.
+	 */
 	public static final int MAX_SAMPLES_PER_BLOCK_200_HZ = 24;
+
+	/**
+	 * Under PPG_FW_CONTROL, the rate each PPG_SR code names, in Hz: the
+	 * first-generation AFE's table (firmware s_ppgSrHz)
+	 */
+	private static final int[] FW_PPG_SR_HZ = {50, 100, 200, 400, 800, 1000, 1600, 3200};
+	/**
+	 * Under PPG_FW_CONTROL, the samples each SMP_AVE code averages: codes 5..7
+	 * are all 32 (firmware s_smpAve)
+	 */
+	private static final int[] FW_PPG_SMP_AVE = {1, 2, 4, 8, 16, 32, 32, 32};
+	/** Under PPG_FW_CONTROL the frame clock is the MAX86176's internal 32.000 kHz oscillator */
+	public static final int FW_PPG_FRAME_CLOCK_HZ = 32000;
+	/**
+	 * Under PPG_FW_CONTROL, the frame clocks one frame takes: three
+	 * measurements of 4 x 117.1 us exposures (firmware
+	 * max86176Ppg_frameClocksPerFrame). The frame divider, 32000 x SMP_AVE /
+	 * PPG_SR, has to be greater, so the fastest rate is 200 Hz.
+	 */
+	public static final int FW_PPG_FRAME_CLOCKS_PER_FRAME = 133;
 
 	public static final int BYTES_PER_CHANNEL = 3;
 	/** Bytes a sample takes in a block without a sample count: always all three channels */
@@ -387,20 +416,71 @@ public class SensorMAX86176 extends SensorMAX86916 {
 
 	/**
 	 * 25 Hz, or 200 Hz from FW 2.02.000 when PPG_SR is 0b010 or above. Under
-	 * PPG_FW_CONTROL ({@link #isPpgFwControlActive()}) the firmware does not read
-	 * PPG_SR and always runs at 25 Hz.
+	 * PPG_FW_CONTROL ({@link #isPpgFwControlActive()}) it is PPG_SR / SMP_AVE,
+	 * {@link #calculateFwPpgRateHz(int, int)}: from a stored payload's header
+	 * bytes 21 and 22, or while streaming from operational config bytes 60 and
+	 * 59.
 	 */
 	@Override
 	public double getSamplingRateFreq() {
-		if(isSampleCountInBlock() && getPpgSrConfigValue()>=PPG_SR_FOR_200_HZ && !isPpgFwControlActive()) {
+		if(isPpgFwControlActive()) {
+			return calculateFwPpgRateHz(getPpgSrConfigValue(), getPpgSampleAverageConfigValue());
+		}
+		if(isSampleCountInBlock() && getPpgSrConfigValue()>=PPG_SR_FOR_200_HZ) {
 			return RATE_HZ_FAST;
 		}
 		return RATE_HZ_DEFAULT;
 	}
 
-	/** The most samples one block can hold at the current rate */
+	/**
+	 * The PPG_SR code the firmware runs under PPG_FW_CONTROL (firmware
+	 * algoHubStream_fwPpgRateForConfig): the one configured, stepped down a code
+	 * at a time, SMP_AVE kept, while the frame divider 32000 x SMP_AVE / PPG_SR
+	 * is no more than the {@link #FW_PPG_FRAME_CLOCKS_PER_FRAME} clocks a frame
+	 * takes. So PPG_SR 400 Hz and above, averaging 1 sample, run as 200 Hz, and
+	 * 1000 Hz averaging 4 runs as 800 Hz.
+	 * <p>
+	 * Predicting the rate from an operational config needs the step-down. A
+	 * stored payload's header byte 21 already holds the code the firmware ran,
+	 * which this returns unchanged.
+	 *
+	 * @param ppgSrCode PPG_SR, bits 4..2 of PPG_MODE_CONFIG2 (0..7)
+	 * @param smpAveCode SMP_AVE, bits 7..5 of PPG_FIFO_CONFIG (0..7)
+	 * @return the PPG_SR code run, 0..7
+	 */
+	public static int calculateFwPpgSrCodeRun(int ppgSrCode, int smpAveCode) {
+		int sr = ppgSrCode & 0x07;
+		int smpAve = FW_PPG_SMP_AVE[smpAveCode & 0x07];
+		// At code 0 the divider is 640 x SMP_AVE, which always fits
+		while(sr>0 && (FW_PPG_FRAME_CLOCK_HZ*smpAve)/FW_PPG_SR_HZ[sr]<=FW_PPG_FRAME_CLOCKS_PER_FRAME) {
+			sr--;
+		}
+		return sr;
+	}
+
+	/**
+	 * The id-4 rate under PPG_FW_CONTROL (DEV-1624): the rate PPG_SR names on the
+	 * first-generation AFE (50, 100, 200, 400, 800, 1000, 1600, 3200 Hz), after
+	 * the step-down in {@link #calculateFwPpgSrCodeRun(int, int)}, divided by the
+	 * samples SMP_AVE averages (1, 2, 4, 8, 16, then 32 for codes 5..7). So
+	 * 1.5625 to 200 Hz: PPG_SR code 0 (50 Hz) with SMP_AVE code 1 (2 samples) is
+	 * 25 Hz, and with SMP_AVE code 0 (1 sample) 50 Hz.
+	 *
+	 * @param ppgSrCode PPG_SR, bits 4..2 of PPG_MODE_CONFIG2 (0..7)
+	 * @param smpAveCode SMP_AVE, bits 7..5 of PPG_FIFO_CONFIG (0..7)
+	 * @return the rate in Hz
+	 */
+	public static double calculateFwPpgRateHz(int ppgSrCode, int smpAveCode) {
+		int sr = calculateFwPpgSrCodeRun(ppgSrCode, smpAveCode);
+		return ((double) FW_PPG_SR_HZ[sr]) / FW_PPG_SMP_AVE[smpAveCode & 0x07];
+	}
+
+	/**
+	 * The most samples one block can hold at the current rate: fewer above
+	 * 25 Hz, where the hub reads 8 frames per output sample
+	 */
 	public int getMaxSamplesPerBlock() {
-		return getSamplingRateFreq()==RATE_HZ_FAST? MAX_SAMPLES_PER_BLOCK_200_HZ:MAX_SAMPLES_PER_BLOCK;
+		return getSamplingRateFreq()>RATE_HZ_DEFAULT? MAX_SAMPLES_PER_BLOCK_200_HZ:MAX_SAMPLES_PER_BLOCK;
 	}
 
 	/**

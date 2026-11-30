@@ -1195,7 +1195,8 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		} else if(sensorClassKey==AbstractSensor.SENSORS.MAX86176 && isHwPpgAndAnyMaxChEnabled()) {
 			// Second-generation Pulse+ hub PPG: the hub's exposure control sets the LED
 			// currents and the AFE, so the first-generation pulse width, LED amplitude,
-			// averaging and ADC range in the header say nothing about this data.
+			// averaging and ADC range in the header say nothing about this data. Under
+			// PPG_FW_CONTROL the averaging sets the rate, which getSamplingRateFreq() gives.
 			SensorMAX86176 sensorMax86176 = getSensorMax86176();
 			sb.append(generateCalcSamplingRateConfigStr(sensorClassKey, sensorMax86176.getSamplingRateFreq(), calculatedSamplingRate));
 			sb.append("Channels = ");
@@ -1493,8 +1494,9 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	 * Whether the Pulse+ PPG is run by the nRF firmware, with the MAX32674C hub
 	 * only as a bridge (DEV-1624; verisense-firmware
 	 * docs/VERISENSE_SENSOR_HUB_ALGORITHMS.md section 4.4). Then the hub PPG
-	 * always runs at 25 Hz whatever PPG_SR says, there is no id-8 algorithm
-	 * block, and a stored payload's header records the LED drive at packaging
+	 * runs at PPG_SR / SMP_AVE
+	 * ({@link SensorMAX86176#calculateFwPpgRateHz(int, int)}), there is no id-8
+	 * algorithm block, and a stored payload's header records the LED drive at packaging
 	 * (see {@link SensorMAX86176#isLedDriveRecorded()}). It is active when all of
 	 * these hold:
 	 * <ul>
