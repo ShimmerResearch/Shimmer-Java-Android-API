@@ -40,7 +40,9 @@ public class AsmBinaryFileConstants {
 		public static final int PAYLOAD_CONFIG12 = 23;
 		public static final int PAYLOAD_CONFIG13 = 24;
 		// Second-generation (payload design v13) only: GEN_CFG_3 at abs byte 29 (rel 25)
-		// carries the mag/light/skin-temp/algo-hub enables + LED mode.
+		// carries the mag/light/skin-temp/algo-hub enables + LED mode. A copy of
+		// operational config byte 4: from FW v2.02.000 bit 7 is PPG_FW_CONTROL
+		// (DEV-1624) and bit 6 PPG_BOTH_PDS (DEV-1629), see OP_CONFIG_BIT_MASK.
 		public static final int GEN_CFG_3 = 25;
 		/** Second-generation only (abs byte 30): ambient-light gain index in bits
 		 * 2:0, the effective sample-rate index in bits 6:3 from FW v2.02.000 where

@@ -169,8 +169,9 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	/**
 	 * GEN_CFG_3 as configured: operational config byte 4, or a second-generation
 	 * stored payload's header byte 29, which is a copy of it. Only bit 7
-	 * (PPG_FW_CONTROL) and bit 5 (ALGO_HUB_EN) are modelled; the others are
-	 * carried from the config read to the config written unchanged.
+	 * (PPG_FW_CONTROL), bit 6 (PPG_BOTH_PDS) and bit 5 (ALGO_HUB_EN) are
+	 * modelled; the others are carried from the config read to the config
+	 * written unchanged.
 	 */
 	private int genCfg3 = 0;
 
@@ -305,6 +306,15 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		 * {@link VerisenseDevice#isPpgFwControlActive()}.
 		 */
 		public static final ShimmerVerObject CCF_GEN2_PPG_FW_CONTROL = new ShimmerVerObject(FW_ID.UNKNOWN, 2, 2, 0);
+		/**
+		 * Pulse+ hub PPG with both photodiodes (DEV-1629): operational config byte
+		 * 4 (GEN_CFG_3) bit 6, PPG_BOTH_PDS, is acted on, and a stored payload's
+		 * header records it in byte 29. Earlier firmware ignores the bit (it was
+		 * PPG_VIA_HUB, reserved and never written by a released host), so a set bit
+		 * means something only from this version. See
+		 * {@link VerisenseDevice#isPpgBothPdsActive()}.
+		 */
+		public static final ShimmerVerObject CCF_GEN2_PPG_BOTH_PDS = new ShimmerVerObject(FW_ID.UNKNOWN, 2, 2, 0);
 	}
 
 	public static class FW_SPECIAL_VERSIONS {
@@ -478,8 +488,8 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_2] |= (passkeyMode.ordinal() & OP_CONFIG_BIT_MASK.PASSKEY_MODE) << OP_CONFIG_BIT_SHIFT.PASSKEY_MODE;
 			configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_2] |= (batteryType.ordinal() & OP_CONFIG_BIT_MASK.BATTERY_TYPE) << OP_CONFIG_BIT_SHIFT.BATTERY_TYPE;
 
-			// As read, with PPG_FW_CONTROL as set (DEV-1624). Before it this byte was
-			// always written as 0.
+			// As read, with PPG_FW_CONTROL (DEV-1624) and PPG_BOTH_PDS (DEV-1629) as
+			// set. Before DEV-1624 this byte was always written as 0.
 			configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_3] = (byte) (genCfg3 & 0xFF);
 
 			configBytes[OP_CONFIG_BYTE_INDEX.START_TIME_BYTE_0] = (byte) (recordingStartTimeMinutes & 0xFF);
@@ -1201,6 +1211,10 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			sb.append("Channels = ");
 			sb.append(sensorMax86176.getEnabledChannelsString());
 			sb.append("; ");
+			if(sensorMax86176.isPpgBothPdsActive()) {
+				// DEV-1629: each colour's second photodiode too
+				sb.append("Photodiodes = Both; ");
+			}
 			sb.append(SENSOR_CONFIG_STRINGS.RESOLUTION);
 			sb.append("24-bit");
 			sb.append("}");
@@ -1514,6 +1528,63 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 				&& isPpgFwControl()
 				&& !isAlgoHubEnabled()
 				&& (getEnabledSensors() & HUB_PPG_CHANNEL_ENABLE_BITS)!=0;
+	}
+
+	/**
+	 * @return whether PPG_BOTH_PDS (GEN_CFG_3 bit 6) is set in the config, as
+	 *         configured. Whether the firmware acts on it is
+	 *         {@link #isPpgBothPdsActive()}.
+	 * @see OP_CONFIG_BIT_MASK#PPG_BOTH_PDS
+	 */
+	public boolean isPpgBothPds() {
+		return (genCfg3 & OP_CONFIG_BIT_MASK.PPG_BOTH_PDS)!=0;
+	}
+
+	/**
+	 * Set or clear PPG_BOTH_PDS (operational config byte 4 bit 6, DEV-1629),
+	 * leaving the other bits of the byte as they were read. The hub PPG
+	 * channels follow at once: each colour gains or loses its second
+	 * photodiode's channel when {@link #isPpgBothPdsActive()} changes.
+	 *
+	 * @see OP_CONFIG_BIT_MASK#PPG_BOTH_PDS
+	 */
+	public void setPpgBothPds(boolean ppgBothPds) {
+		if(ppgBothPds) {
+			genCfg3 |= OP_CONFIG_BIT_MASK.PPG_BOTH_PDS;
+		} else {
+			genCfg3 &= ~OP_CONFIG_BIT_MASK.PPG_BOTH_PDS;
+		}
+		genCfg3 &= 0xFF;
+
+		SensorMAX86176 sensorMax86176 = getSensorMax86176();
+		if(sensorMax86176!=null) {
+			sensorMax86176.updateChannelsForPhotodiodes();
+		}
+	}
+
+	/**
+	 * Whether each enabled colour of the Pulse+ hub PPG carries both of its
+	 * photodiodes (DEV-1629; verisense-firmware
+	 * docs/VERISENSE_SENSOR_HUB_ALGORITHMS.md section 4.3): two signed 24-bit
+	 * values a colour in every id-4 sample, the regulated photodiode first and
+	 * the other second (see {@link SensorMAX86176}). It is keyed on the bit; the
+	 * block carries no flag of its own. It is active when all of these hold:
+	 * <ul>
+	 * <li>the hardware is a second-generation Pulse+ ({@link #isHubPpgHardware()});</li>
+	 * <li>the firmware is {@link FW_CHANGES#CCF_GEN2_PPG_BOTH_PDS} or later.
+	 * Earlier firmware ignores the bit, so a set bit there means nothing;</li>
+	 * <li>PPG_BOTH_PDS is set ({@link #isPpgBothPds()}): operational config
+	 * byte 4, or a stored payload's header byte 29.</li>
+	 * </ul>
+	 * It applies whether the hub's algorithm or the nRF firmware
+	 * ({@link #isPpgFwControlActive()}) runs the PPG. A stream carries no header,
+	 * so while streaming this is what the operational config read from the
+	 * device and its firmware version say.
+	 */
+	public boolean isPpgBothPdsActive() {
+		return isHubPpgHardware()
+				&& compareFwVersions(getShimmerVerObject(), FW_CHANGES.CCF_GEN2_PPG_BOTH_PDS)
+				&& isPpgBothPds();
 	}
 
 	public boolean doesHwSupportUsb() {
@@ -2274,7 +2345,7 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	/**
 	 * How many samples a Pulse+ hub PPG block (sensor ID 4 on second-generation
 	 * hardware) holds, checked against what such a block can hold and against the
-	 * bytes there are. See {@link SensorMAX86176} for the two layouts.
+	 * bytes there are. See {@link SensorMAX86176} for the layouts.
 	 *
 	 * @param dataStartIndex where the block's data starts, after its sensor ID and end ticks
 	 * @param blockDataLength the data's length if known from outside the block, else {@link #BLOCK_DATA_LENGTH_UNKNOWN}
@@ -2316,7 +2387,9 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		int maxSamplesPerBlock = sensorMax86176.getMaxSamplesPerBlock();
 		if(sampleCount>maxSamplesPerBlock) {
 			throw new IOException("Hub PPG block (sensor ID 4) from FW " + fwVersion + " holds " + sampleCount + " samples, more than the "
-					+ maxSamplesPerBlock + " a block holds at " + sensorMax86176.getSamplingRateFreq() + " " + CHANNEL_UNITS.FREQUENCY + ". " + blockLocation);
+					+ maxSamplesPerBlock + " a block holds at " + sensorMax86176.getSamplingRateFreq() + " " + CHANNEL_UNITS.FREQUENCY
+					+ (sensorMax86176.isPpgBothPdsActive()? " with both photodiodes of " + sensorMax86176.getEnabledChannelsString():"")
+					+ ". " + blockLocation);
 		}
 		if(dataStartIndex + blockBytes > byteBuffer.length) {
 			throw new IOException("Hub PPG block (sensor ID 4) from FW " + fwVersion + " holds " + sampleCount + " samples of " + bytesPerSample
@@ -2382,7 +2455,8 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 
 	/**
 	 * Parser for a Pulse+ hub PPG block (see {@link SensorMAX86176}): an optional
-	 * sample count, then samples of green, IR and red counts that are rearranged
+	 * sample count, then samples of green, IR and red counts (one value a colour,
+	 * or two with PPG_BOTH_PDS, DEV-1629) that are rearranged
 	 * into the packet order {@link #buildMsgForSensorList} reads.
 	 * <p>
 	 * Both halves of a block split at midday or midnight are handed the whole
