@@ -15,6 +15,11 @@ class FakeBleRadio implements BleRadio {
 	final List<byte[]> written = Collections.synchronizedList(new ArrayList<byte[]>());
 	/** Events queued during connect(), before it returns: the native side may deliver data that early. */
 	final List<NativeBleEvent> duringConnect = new ArrayList<NativeBleEvent>();
+	/** Whether the radio is scanning, and how often it was told to start and stop. */
+	volatile boolean scanning = false;
+	volatile int scanStarts = 0;
+	volatile int scanStops = 0;
+	volatile int retrieves = 0;
 	private long mNextHandle = 1;
 
 	void push(NativeBleEvent event) {
@@ -22,15 +27,20 @@ class FakeBleRadio implements BleRadio {
 	}
 
 	@Override
-	public void startScan() {
+	public synchronized void startScan() {
+		scanning = true;
+		scanStarts++;
 	}
 
 	@Override
-	public void stopScan() {
+	public synchronized void stopScan() {
+		scanning = false;
+		scanStops++;
 	}
 
 	@Override
-	public int retrieveConnected(String[] serviceUuids) {
+	public synchronized int retrieveConnected(String[] serviceUuids) {
+		retrieves++;
 		return 0;
 	}
 
