@@ -137,8 +137,8 @@ over BLE on Windows.
 
 Two things are open, and neither has a known cause:
 
-- **`inStream` fails over BLE, intermittently.** In 4 of 8 runs at 256 Hz, and in neither of the
-  two shortened runs that passed at 51.2 Hz and 256 Hz back to back:
+- **`inStream` fails over BLE, intermittently:** in 4 of 8 runs at 256 Hz. The one run at
+  51.2 Hz passed, which is too few to say the rate matters.
   - A run fails at its first in-stream request or not at all. The stream runs cleanly; the status
     request, 2 s into the stream, gets no reply; the driver's next write then never returns; and
     the link is lost about 30 s later. Because the driver's IO thread is held in that write, it
@@ -150,10 +150,10 @@ Two things are open, and neither has a known cause:
   - Other commands were not affected: `STOP_STREAMING_COMMAND` after 5 to 30 s of a quiet stream
     was answered in about 15 of 15 runs, and `queueStress` got its replies, sending from the
     moment the stream started.
-  - **It is not this library alone.** shimmer-host-core's HIL met the same on another Shimmer3R
-    over BLE from a Mac on 2026-11-05, through Python (bleak) and Swift, which share none of this
-    code: in-stream reads that time out, then no ACK for `STOP_STREAMING_COMMAND`; cause open
-    (its `bindings/TESTED.md`). So the firmware, or macOS with it, is the likelier place.
+  - **It is not this library alone.** The shimmer-logandstream HIL met the same on another
+    Shimmer3R over BLE from a Mac on 2026-11-05, through Python and Swift BLE links that share
+    none of this code: in-stream reads that time out, then no ACK for `STOP_STREAMING_COMMAND`,
+    cause open. So the firmware, or macOS with it, is the likelier place.
   - Over Classic this scenario is part of the release gate. It has not been run over BLE on
     Windows.
   - One thing here is the library's own: a native write has no time limit, so a link that stops
