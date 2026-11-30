@@ -153,11 +153,18 @@ Two things are open, and neither has a known cause:
   - Nothing in the host's logs tells a failing run from a passing one before the request: the
     same MTU (515), the same timings to within tens of milliseconds.
   - **It depends on the command, not on the write.** With the first command sent 2 s into the
-    stream, eight sessions each, same timing: `STOP_STREAMING_COMMAND` was answered 8 of 8 times,
-    `GET_STATUS_COMMAND` 5 of 8 and `GET_VBATT_COMMAND` 4 of 8. All three are one-byte writes down
-    the same path, so a write that is simply not delivered would fail the stop as often. That
-    points at how the unit handles a request for a reply while it streams. After a request that
-    goes unanswered, a stop is not answered either.
+    stream, eight sessions per command, same timing, on two Shimmer3R units (both LogAndStream
+    v1.1.29):
+
+    | First command | Answered on B26C | Answered on EB67 |
+    |---|---|---|
+    | `STOP_STREAMING_COMMAND` | 16 of 16 (two rounds) | 8 of 8 |
+    | `GET_STATUS_COMMAND` | 5 of 8 | 2 of 8 |
+    | `GET_VBATT_COMMAND` | 4 of 8 | 3 of 8 |
+
+    All three are one-byte writes down the same path, so a write that is simply not delivered
+    would fail the stop as often. That points at how the unit handles a request for a reply
+    while it streams. After a request that goes unanswered, a stop is not answered either.
   - `queueStress` got its replies in its one run, sending from the moment the stream started.
   - **It is not this library alone.** The shimmer-logandstream HIL met the same on another
     Shimmer3R over BLE from a Mac on 2026-11-05, through Python and Swift BLE links that share
