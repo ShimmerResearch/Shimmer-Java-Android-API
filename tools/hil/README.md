@@ -132,21 +132,37 @@ over BLE on Windows.
 | `samplingRates` (51.2, 256, 512 Hz) | passed |
 | `idleStart` | passed |
 | `queueStress` (306 status and 306 battery replies while streaming) | passed |
-| `inStream` | **failed, twice, the same way** |
+| `inStream` | **fails about half the time**: 4 of 8 runs at 256 Hz, always the same way |
 | `rollover`, `midStreamSet` | not run |
 
 Two things are open, and neither has a known cause:
 
-- **`inStream` fails over BLE.** The stream runs cleanly for 5 s. The first status request, 2 s
-  into the stream, gets no reply. When the directory request follows 3 s later, the stream stops,
-  and the link is lost at the next write. The unit answers again on the next connection. Over
-  Classic this scenario is part of the release gate. `queueStress` gets in-stream replies over
-  BLE, so they do work in general.
+- **`inStream` fails over BLE, intermittently.** In 4 of 8 runs at 256 Hz, and in neither of the
+  two shortened runs that passed at 51.2 Hz and 256 Hz back to back:
+  - A run fails at its first in-stream request or not at all. The stream runs cleanly; the status
+    request, 2 s into the stream, gets no reply; the driver's next write then never returns; and
+    the link is lost about 30 s later. Because the driver's IO thread is held in that write, it
+    stops reading, so the stream looks as if it stopped. The unit answers again on the next
+    connection.
+  - When the first request is answered, every later one in that run is too.
+  - Nothing in the host's logs tells a failing run from a passing one before the request: the
+    same MTU (515), the same timings to within tens of milliseconds.
+  - Other commands were not affected: `STOP_STREAMING_COMMAND` after 5 to 30 s of a quiet stream
+    was answered in about 15 of 15 runs, and `queueStress` got its replies, sending from the
+    moment the stream started.
+  - **It is not this library alone.** shimmer-host-core's HIL met the same on another Shimmer3R
+    over BLE from a Mac on 2026-11-05, through Python (bleak) and Swift, which share none of this
+    code: in-stream reads that time out, then no ACK for `STOP_STREAMING_COMMAND`; cause open
+    (its `bindings/TESTED.md`). So the firmware, or macOS with it, is the likelier place.
+  - Over Classic this scenario is part of the release gate. It has not been run over BLE on
+    Windows.
+  - One thing here is the library's own: a native write has no time limit, so a link that stops
+    taking writes holds the driver's IO thread until the link drops.
 - **A configuration write left one unit unresponsive.** In the very first run, on unit 2F31, the
   second `SET_INFOMEM_COMMAND` got no ACK, the driver dropped the link, and the unit answered
   nothing on three further BLE connections. In that run the configure began while the connect
   sequence's last command (`SET_RWC_COMMAND`) was still waiting for its ACK; in the runs that
-  passed, that ACK had arrived first. The same write passed on B26C eight times, so its 132-byte
+  passed, that ACK had arrived first. The same write passed on B26C in every later run, so its 132-byte
   length is not the cause. The symptom is the one DEV-1246 describes.
 
 Until the second is understood, a run over BLE can leave a unit needing a power cycle, so use one
