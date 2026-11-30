@@ -30,6 +30,9 @@ public class BleCentral {
 	private final Map<Long, List<NativeBleEvent>> mPending = new HashMap<Long, List<NativeBleEvent>>();
 	private final Map<String, BleScanResult> mDiscovered = new LinkedHashMap<String, BleScanResult>();
 	private final List<BleScanListener> mScanListeners = new CopyOnWriteArrayList<BleScanListener>();
+	/** How many startScan() calls have not been stopped yet; guarded by mScanLock, which also orders the radio's start and stop. */
+	private final Object mScanLock = new Object();
+	private int mScanners = 0;
 	private final Thread mDispatcher;
 	private volatile boolean mRunning = true;
 
@@ -82,14 +85,24 @@ public class BleCentral {
 	 * Starts scanning, and also reports Shimmer devices that are already connected to this
 	 * machine, since those do not advertise. Windows, for one, keeps a link open after the
 	 * process that owned it is killed, so without this a restarted app could not find the device.
+	 * <p>
+	 * Pair each call with one {@link #stopScan()}: the scan is shared, and runs until every caller
+	 * has stopped it.
 	 */
 	public void startScan() throws NativeBleException {
-		mRadio.startScan();
-		try {
-			mRadio.retrieveConnected(allProfileServices());
-		} catch (NativeBleException e) {
-			// The scan itself is running; only already-connected devices are missed.
-			System.err.println("BleCentral: could not list connected devices: " + e.getMessage());
+		synchronized (mScanLock) {
+			if (mScanners == 0) {
+				mRadio.startScan();
+			}
+			mScanners++;
+			// Asked for by every scanner, not only the first: connected devices are reported once
+			// per request, and a scanner that joins a running scan has not heard of them.
+			try {
+				mRadio.retrieveConnected(allProfileServices());
+			} catch (NativeBleException e) {
+				// The scan itself is running; only already-connected devices are missed.
+				System.err.println("BleCentral: could not list connected devices: " + e.getMessage());
+			}
 		}
 	}
 
@@ -102,8 +115,21 @@ public class BleCentral {
 		return services;
 	}
 
+	/**
+	 * Ends one {@link #startScan()}. The radio has a single scan, which everyone who is scanning
+	 * shares, so it stops only when the last of them stops: two Consensys rows connecting at once
+	 * each scan for their own unit, and the first to find it must not end the other's scan
+	 * (DEV-1504). A stop with no scan running still reaches the radio.
+	 */
 	public void stopScan() throws NativeBleException {
-		mRadio.stopScan();
+		synchronized (mScanLock) {
+			if (mScanners > 1) {
+				mScanners--;
+				return;
+			}
+			mScanners = 0;
+			mRadio.stopScan();
+		}
 	}
 
 	/** Every device seen since this instance was created, in the order first seen, with its latest details. */

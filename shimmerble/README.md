@@ -42,6 +42,9 @@ Design rules that matter when changing it:
 - **Devices are scanned before they are connected.** btleplug cannot connect to an address it has
   not seen advertising on Windows or macOS. A device already connected to this machine does not
   advertise; `retrieve_connected` reports those (see "Windows: devices it still holds").
+- **The scan is shared.** The radio has one scan. `BleCentral.startScan()` and `stopScan()` count
+  their callers, and the radio stops only when the last one stops, so two connections that scan
+  at the same time don't end each other's scan. Pair every start with one stop.
 - **Device IDs are opaque strings**: the MAC address on Windows, a CoreBluetooth UUID on macOS
   (macOS never exposes MAC addresses). Devices are matched by advertised name, which also picks
   the BLE service (`BleUartProfile`).

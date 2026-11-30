@@ -141,4 +141,45 @@ public class API_00051_NativeBleCentralTest {
 		assertEquals(BleUartProfile.SHIMMER3R, device.getProfile());
 		assertEquals(1, mCentral.getDiscoveredDevices().size());
 	}
+
+	/**
+	 * Two rows connecting at once each scan for their own unit, on one radio. The first to find its
+	 * unit must not stop the scan the other is still waiting on.
+	 */
+	@Test
+	public void aScanStaysOnUntilEveryoneWhoStartedItHasStoppedIt() throws Exception {
+		mCentral.startScan();
+		mCentral.startScan();
+
+		mCentral.stopScan();
+		assertTrue("the second scanner is still waiting, so the radio must keep scanning", mRadio.scanning);
+		assertEquals(0, mRadio.scanStops);
+
+		mCentral.stopScan();
+		assertTrue("the last scanner stopped, so the radio must stop", !mRadio.scanning);
+		assertEquals(1, mRadio.scanStops);
+	}
+
+	/** Each scanner needs the already-connected devices reported to it: they are only reported on request. */
+	@Test
+	public void everyScannerAsksForTheConnectedDevices() throws Exception {
+		mCentral.startScan();
+		mCentral.startScan();
+		assertEquals(1, mRadio.scanStarts);
+		assertEquals(2, mRadio.retrieves);
+		mCentral.stopScan();
+		mCentral.stopScan();
+	}
+
+	/** A stop with no scan running still reaches the radio, as it did before scans were shared. */
+	@Test
+	public void aStopWithNoScanRunningStillStopsTheRadio() throws Exception {
+		mCentral.stopScan();
+		assertEquals(1, mRadio.scanStops);
+
+		mCentral.startScan();
+		assertTrue(mRadio.scanning);
+		mCentral.stopScan();
+		assertTrue(!mRadio.scanning);
+	}
 }
