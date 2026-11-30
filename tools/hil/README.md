@@ -152,9 +152,13 @@ Two things are open, and neither has a known cause:
   - When the first request is answered, every later one in that run is too.
   - Nothing in the host's logs tells a failing run from a passing one before the request: the
     same MTU (515), the same timings to within tens of milliseconds.
-  - Other commands were not affected: `STOP_STREAMING_COMMAND` after 5 to 30 s of a quiet stream
-    was answered in about 15 of 15 runs, and `queueStress` got its replies, sending from the
-    moment the stream started.
+  - **It depends on the command, not on the write.** With the first command sent 2 s into the
+    stream, eight sessions each, same timing: `STOP_STREAMING_COMMAND` was answered 8 of 8 times,
+    `GET_STATUS_COMMAND` 5 of 8 and `GET_VBATT_COMMAND` 4 of 8. All three are one-byte writes down
+    the same path, so a write that is simply not delivered would fail the stop as often. That
+    points at how the unit handles a request for a reply while it streams. After a request that
+    goes unanswered, a stop is not answered either.
+  - `queueStress` got its replies in its one run, sending from the moment the stream started.
   - **It is not this library alone.** The shimmer-logandstream HIL met the same on another
     Shimmer3R over BLE from a Mac on 2026-11-05, through Python and Swift BLE links that share
     none of this code: in-stream reads that time out, then no ACK for `STOP_STREAMING_COMMAND`,
