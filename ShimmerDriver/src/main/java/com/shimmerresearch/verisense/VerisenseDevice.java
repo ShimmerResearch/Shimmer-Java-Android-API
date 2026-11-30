@@ -166,6 +166,13 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	private int adaptiveSchedulerFailCount = 255;
 	private int ppgRecordingDurationSeconds = 0;
 	private int ppgRecordingIntervalMinutes = 0;
+	/**
+	 * GEN_CFG_3 as configured: operational config byte 4, or a second-generation
+	 * stored payload's header byte 29, which is a copy of it. Only bit 7
+	 * (PPG_FW_CONTROL) and bit 5 (ALGO_HUB_EN) are modelled; the others are
+	 * carried from the config read to the config written unchanged.
+	 */
+	private int genCfg3 = 0;
 
 	public static enum BLE_TX_POWER implements ISensorConfig {
 		PLUS_8_DBM("+8 dBm", (byte) 0x08),
@@ -289,6 +296,15 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		 * the same bytes parse differently either side of it.
 		 */
 		public static final ShimmerVerObject CCF_GEN2_HUB_PPG_COUNT = new ShimmerVerObject(FW_ID.UNKNOWN, 2, 2, 0);
+		/**
+		 * Pulse+ firmware-controlled PPG (DEV-1624): operational config byte 4
+		 * (GEN_CFG_3) bit 7, PPG_FW_CONTROL, is acted on, and a stored payload's
+		 * header records it in byte 29 and the LED drive in bytes 23..27. Earlier
+		 * firmware ignores the bit but still copies it into header byte 29, so the
+		 * header bit means something only from this version. See
+		 * {@link VerisenseDevice#isPpgFwControlActive()}.
+		 */
+		public static final ShimmerVerObject CCF_GEN2_PPG_FW_CONTROL = new ShimmerVerObject(FW_ID.UNKNOWN, 2, 2, 0);
 	}
 
 	public static class FW_SPECIAL_VERSIONS {
@@ -462,6 +478,10 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_2] |= (passkeyMode.ordinal() & OP_CONFIG_BIT_MASK.PASSKEY_MODE) << OP_CONFIG_BIT_SHIFT.PASSKEY_MODE;
 			configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_2] |= (batteryType.ordinal() & OP_CONFIG_BIT_MASK.BATTERY_TYPE) << OP_CONFIG_BIT_SHIFT.BATTERY_TYPE;
 
+			// As read, with PPG_FW_CONTROL as set (DEV-1624). Before it this byte was
+			// always written as 0.
+			configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_3] = (byte) (genCfg3 & 0xFF);
+
 			configBytes[OP_CONFIG_BYTE_INDEX.START_TIME_BYTE_0] = (byte) (recordingStartTimeMinutes & 0xFF);
 			configBytes[OP_CONFIG_BYTE_INDEX.START_TIME_BYTE_1] = (byte) ((recordingStartTimeMinutes >> 8) & 0xFF);
 			configBytes[OP_CONFIG_BYTE_INDEX.START_TIME_BYTE_2] = (byte) ((recordingStartTimeMinutes >> 16) & 0xFF);
@@ -532,6 +552,8 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		long enabledSensors = 0 ; 
 				
 		if (commType == COMMUNICATION_TYPE.SD) {
+			// Only a second-generation header carries GEN_CFG_3 (byte 29), read below
+			genCfg3 = 0;
 			isExtendedPayloadConfig = isExtendedPayloadConfig(configBytes[PAYLOAD_CONFIG_BYTE_INDEX.PAYLOAD_CONFIG0]);
 			dataCompressionMode = DATA_COMPRESSION_MODE.values()[(configBytes[PAYLOAD_CONFIG_BYTE_INDEX.PAYLOAD_CONFIG0]>>0)&0x03];
 			
@@ -594,6 +616,8 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			passkeyMode = PASSKEY_MODE.values()[(configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_2] >> OP_CONFIG_BIT_SHIFT.PASSKEY_MODE) & OP_CONFIG_BIT_MASK.PASSKEY_MODE];
 			batteryType = BATTERY_TYPE.values()[(configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_2] >> OP_CONFIG_BIT_SHIFT.BATTERY_TYPE) & OP_CONFIG_BIT_MASK.BATTERY_TYPE];
 
+			genCfg3 = configBytes[OP_CONFIG_BYTE_INDEX.GEN_CFG_3] & 0xFF;
+
 			recordingStartTimeMinutes = AbstractPayload.parseByteArrayAtIndex(configBytes, OP_CONFIG_BYTE_INDEX.START_TIME_BYTE_0, CHANNEL_DATA_TYPE.UINT24);
 			recordingEndTimeMinutes = AbstractPayload.parseByteArrayAtIndex(configBytes, OP_CONFIG_BYTE_INDEX.END_TIME_BYTE_0, CHANNEL_DATA_TYPE.UINT24);
 			
@@ -622,6 +646,9 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 			if((gen2Cfg0 & (1<<6))!=0) { enabledSensors |= Configuration.Verisense.SensorBitmap.LSM6DSV_ACCEL; }
 			if((gen2Cfg0 & (1<<5))!=0) { enabledSensors |= Configuration.Verisense.SensorBitmap.LSM6DSV_GYRO; }
 			int gen2GenCfg3 = configBytes[PAYLOAD_CONFIG_BYTE_INDEX.GEN_CFG_3] & 0xFF;
+			// Before the sensors parse their config: the Pulse+ PPG reads its LED drive
+			// only when isPpgFwControlActive() (DEV-1624)
+			genCfg3 = gen2GenCfg3;
 			if((gen2GenCfg3 & (1<<2))!=0) { enabledSensors |= Configuration.Verisense.SensorBitmap.LSM6DSV_MAG; }
 			if((gen2GenCfg3 & (1<<3))!=0) { enabledSensors |= Configuration.Verisense.SensorBitmap.VD6283; }
 			if((gen2GenCfg3 & (1<<4))!=0) { enabledSensors |= Configuration.Verisense.SensorBitmap.MLX90632; }
@@ -1168,7 +1195,8 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		} else if(sensorClassKey==AbstractSensor.SENSORS.MAX86176 && isHwPpgAndAnyMaxChEnabled()) {
 			// Second-generation Pulse+ hub PPG: the hub's exposure control sets the LED
 			// currents and the AFE, so the first-generation pulse width, LED amplitude,
-			// averaging and ADC range in the header say nothing about this data.
+			// averaging and ADC range in the header say nothing about this data. Under
+			// PPG_FW_CONTROL the averaging sets the rate, which getSamplingRateFreq() gives.
 			SensorMAX86176 sensorMax86176 = getSensorMax86176();
 			sb.append(generateCalcSamplingRateConfigStr(sensorClassKey, sensorMax86176.getSamplingRateFreq(), calculatedSamplingRate));
 			sb.append("Channels = ");
@@ -1412,6 +1440,82 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	public boolean isHubPpgHardware() {
 		int hwId = getHardwareVersion();
 		return hwId==HW_ID.VERISENSE_PULSE_PLUS && isSecondGenerationHardware(hwId, getExpansionBoardRev());
+	}
+
+	/** The green, IR and red enable bits: operational config GEN_CFG_1, or stored payload header byte 17, shifted into {@link #getEnabledSensors()} */
+	private static final long HUB_PPG_CHANNEL_ENABLE_BITS = Configuration.Verisense.SensorBitmap.MAX86916_PPG_GREEN
+			| Configuration.Verisense.SensorBitmap.MAX86XXX_PPG_IR
+			| Configuration.Verisense.SensorBitmap.MAX86XXX_PPG_RED;
+
+	/**
+	 * @return GEN_CFG_3 as configured: operational config byte 4, or a
+	 *         second-generation stored payload's header byte 29 (0 in an earlier
+	 *         header)
+	 */
+	public int getGenCfg3() {
+		return genCfg3;
+	}
+
+	/**
+	 * @return whether PPG_FW_CONTROL (GEN_CFG_3 bit 7) is set in the config, as
+	 *         configured. Whether the firmware acts on it is
+	 *         {@link #isPpgFwControlActive()}.
+	 * @see OP_CONFIG_BIT_MASK#PPG_FW_CONTROL
+	 */
+	public boolean isPpgFwControl() {
+		return (genCfg3 & OP_CONFIG_BIT_MASK.PPG_FW_CONTROL)!=0;
+	}
+
+	/**
+	 * Set or clear PPG_FW_CONTROL (operational config byte 4 bit 7, DEV-1624),
+	 * leaving the other bits of the byte as they were read. The firmware acts on
+	 * it only as {@link #isPpgFwControlActive()} describes.
+	 *
+	 * @see OP_CONFIG_BIT_MASK#PPG_FW_CONTROL
+	 */
+	public void setPpgFwControl(boolean ppgFwControl) {
+		if(ppgFwControl) {
+			genCfg3 |= OP_CONFIG_BIT_MASK.PPG_FW_CONTROL;
+		} else {
+			genCfg3 &= ~OP_CONFIG_BIT_MASK.PPG_FW_CONTROL;
+		}
+		genCfg3 &= 0xFF;
+	}
+
+	/**
+	 * @return whether ALGO_HUB_EN (GEN_CFG_3 bit 5) is set in the config: the
+	 *         MAX32674C algorithm's output under sensor id 8
+	 */
+	public boolean isAlgoHubEnabled() {
+		return (genCfg3 & OP_CONFIG_BIT_MASK.ALGO_HUB_EN)!=0;
+	}
+
+	/**
+	 * Whether the Pulse+ PPG is run by the nRF firmware, with the MAX32674C hub
+	 * only as a bridge (DEV-1624; verisense-firmware
+	 * docs/VERISENSE_SENSOR_HUB_ALGORITHMS.md section 4.4). Then the hub PPG
+	 * runs at PPG_SR / SMP_AVE
+	 * ({@link SensorMAX86176#calculateFwPpgRateHz(int, int)}), there is no id-8
+	 * algorithm block, and a stored payload's header records the LED drive at packaging
+	 * (see {@link SensorMAX86176#isLedDriveRecorded()}). It is active when all of
+	 * these hold:
+	 * <ul>
+	 * <li>the hardware is a second-generation Pulse+ ({@link #isHubPpgHardware()});</li>
+	 * <li>the firmware is {@link FW_CHANGES#CCF_GEN2_PPG_FW_CONTROL} or later.
+	 * Earlier firmware ignores the bit, though it copies it into header byte 29;</li>
+	 * <li>PPG_FW_CONTROL is set ({@link #isPpgFwControl()});</li>
+	 * <li>ALGO_HUB_EN is clear: with the algorithm on, the algorithm wins;</li>
+	 * <li>at least one of green, IR and red is enabled (GEN_CFG_1, or header byte 17).</li>
+	 * </ul>
+	 * A stream carries no header, so while streaming this is what the operational
+	 * config read from the device and its firmware version say.
+	 */
+	public boolean isPpgFwControlActive() {
+		return isHubPpgHardware()
+				&& compareFwVersions(getShimmerVerObject(), FW_CHANGES.CCF_GEN2_PPG_FW_CONTROL)
+				&& isPpgFwControl()
+				&& !isAlgoHubEnabled()
+				&& (getEnabledSensors() & HUB_PPG_CHANNEL_ENABLE_BITS)!=0;
 	}
 
 	public boolean doesHwSupportUsb() {

@@ -11,6 +11,7 @@ import java.util.Map.Entry;
 
 import com.shimmerresearch.driver.Configuration;
 import com.shimmerresearch.driver.ObjectCluster;
+import com.shimmerresearch.driver.ShimmerDevice;
 import com.shimmerresearch.driver.Configuration.CHANNEL_UNITS;
 import com.shimmerresearch.driver.Configuration.COMMUNICATION_TYPE;
 import com.shimmerresearch.driver.Configuration.Verisense.CompatibilityInfoForMaps;
@@ -22,6 +23,7 @@ import com.shimmerresearch.driverUtilities.SensorDetails;
 import com.shimmerresearch.driverUtilities.SensorDetailsRef;
 import com.shimmerresearch.driverUtilities.SensorGroupingDetails;
 import com.shimmerresearch.verisense.VerisenseDevice;
+import com.shimmerresearch.verisense.payloaddesign.AsmBinaryFileConstants.PAYLOAD_CONFIG_BYTE_INDEX;
 
 /**
  * The second-generation Pulse+ PPG (SR68-9/10): a MAX86176 that only the
@@ -48,17 +50,31 @@ import com.shimmerresearch.verisense.VerisenseDevice;
  * warns once when it decodes one.</li>
  * </ul>
  * The values are the AFE's own, not scaled: the hub's automatic exposure
- * control sets the LED currents and gains, and nothing in the header says what
- * they were, so there is nothing to convert them with. Channel names are the
- * ones the first-generation PPG channels use (PPG_Green, PPG_IR, PPG_Red), and
- * so are the enable bits and sensor IDs. Blue is not offered: the board has no
- * blue LED.
+ * control, or the nRF firmware's AGC under PPG_FW_CONTROL, sets the LED
+ * currents and gains, so there is nothing to convert them with. Channel names
+ * are the ones the first-generation PPG channels use (PPG_Green, PPG_IR,
+ * PPG_Red), and so are the enable bits and sensor IDs. Blue is not offered: the
+ * board has no blue LED.
  * <p>
  * The rate is 25 Hz, or 200 Hz when FW 2.02.000 or later is asked for 200 Hz
  * or more by PPG_SR (bits 4..2 of PPG_MODE_CONFIG2, payload header byte 21 or
  * operational config byte 60). It is NOT the first-generation PPG_SR table:
  * PPG_SR 0 and 1 mean 25 Hz here, and earlier firmware ran the hub at 25 Hz
- * whatever PPG_SR said.
+ * whatever PPG_SR said. Under PPG_FW_CONTROL it is PPG_SR / SMP_AVE instead
+ * ({@link #calculateFwPpgRateHz(int, int)}).
+ * <p>
+ * <b>Firmware-controlled PPG</b> (DEV-1624,
+ * {@link VerisenseDevice#isPpgFwControlActive()}): from FW 2.02.000 the nRF
+ * firmware can run the MAX86176 itself, with the hub only as a bridge and no
+ * algorithm. The id-4 blocks are laid out as above, and there is no id-8
+ * block. The rate is the first-generation PPG's: the rate PPG_SR names divided
+ * by the samples SMP_AVE averages (PPG_FIFO_CONFIG bits 7..5, header byte 22
+ * or operational config byte 59), 1.5625 to 200 Hz. Above 25 Hz a block holds
+ * up to {@link #MAX_SAMPLES_PER_BLOCK_200_HZ} samples, as at the hub's own
+ * 200 Hz. A stored payload's header then records each LED's drive at the
+ * moment the payload was packaged, in header bytes 23..27
+ * ({@link #getLedDriveMilliampsGreen()} and the like). The AGC may have
+ * stepped the drive during the payload.
  * <p>
  * The configuration bytes are the first-generation ones (the firmware reads
  * PPG_SR from the same place), which is why this class extends
@@ -78,14 +94,58 @@ public class SensorMAX86176 extends SensorMAX86916 {
 
 	/** The most samples a block holds: firmware NUM_ALGO_PPG_SAMPLES_PER_BLOCK */
 	public static final int MAX_SAMPLES_PER_BLOCK = 32;
-	/** The most samples a 200 Hz block holds: firmware NUM_ALGO_PPG_200HZ_SAMPLES_PER_BLOCK */
+	/**
+	 * The most samples a block holds above 25 Hz: the hub's 200 Hz, or a rate
+	 * above 25 Hz under PPG_FW_CONTROL. Firmware
+	 * NUM_ALGO_PPG_200HZ_SAMPLES_PER_BLOCK.
+	 */
 	public static final int MAX_SAMPLES_PER_BLOCK_200_HZ = 24;
+
+	/**
+	 * Under PPG_FW_CONTROL, the rate each PPG_SR code names, in Hz: the
+	 * first-generation AFE's table (firmware s_ppgSrHz)
+	 */
+	private static final int[] FW_PPG_SR_HZ = {50, 100, 200, 400, 800, 1000, 1600, 3200};
+	/**
+	 * Under PPG_FW_CONTROL, the samples each SMP_AVE code averages: codes 5..7
+	 * are all 32 (firmware s_smpAve)
+	 */
+	private static final int[] FW_PPG_SMP_AVE = {1, 2, 4, 8, 16, 32, 32, 32};
+	/** Under PPG_FW_CONTROL the frame clock is the MAX86176's internal 32.000 kHz oscillator */
+	public static final int FW_PPG_FRAME_CLOCK_HZ = 32000;
+	/**
+	 * Under PPG_FW_CONTROL, the frame clocks one frame takes: three
+	 * measurements of 4 x 117.1 us exposures (firmware
+	 * max86176Ppg_frameClocksPerFrame). The frame divider, 32000 x SMP_AVE /
+	 * PPG_SR, has to be greater, so the fastest rate is 200 Hz.
+	 */
+	public static final int FW_PPG_FRAME_CLOCKS_PER_FRAME = 133;
 
 	public static final int BYTES_PER_CHANNEL = 3;
 	/** Bytes a sample takes in a block without a sample count: always all three channels */
 	public static final int BYTES_PER_SAMPLE_ALL_CHANNELS = 3 * BYTES_PER_CHANNEL;
 	/** The sample-count byte that starts a block from FW 2.02.000 */
 	public static final int SAMPLE_COUNT_BYTES = 1;
+
+	/**
+	 * Stored payload header bytes 23, 24 and 25 (PAYLOAD_CONFIG8..10) under
+	 * PPG_FW_CONTROL: the green, IR and red LEDs' MEASm_DRVA_PA drive codes,
+	 * 0..255. Header byte 26 is 0.
+	 */
+	public static final int[] HEADER_INDEX_LED_DRIVE_CODE_GREEN_IR_RED = {
+			PAYLOAD_CONFIG_BYTE_INDEX.PAYLOAD_CONFIG8,
+			PAYLOAD_CONFIG_BYTE_INDEX.PAYLOAD_CONFIG9,
+			PAYLOAD_CONFIG_BYTE_INDEX.PAYLOAD_CONFIG10};
+	/**
+	 * Stored payload header byte 27 (PAYLOAD_CONFIG12) under PPG_FW_CONTROL: the
+	 * three LEDs' MEASm_LED_RGE ranges, two bits each, green in bits 1..0, IR in
+	 * 3..2 and red in 5..4
+	 */
+	public static final int HEADER_INDEX_LED_RANGES = PAYLOAD_CONFIG_BYTE_INDEX.PAYLOAD_CONFIG12;
+	/** Bit shift of the green, IR and red ranges in {@link #HEADER_INDEX_LED_RANGES} */
+	public static final int[] LED_RANGE_BIT_SHIFT_GREEN_IR_RED = {0, 2, 4};
+	/** The drive step at range 0 (32 mA full scale): 0.125 mA a code */
+	public static final double LED_DRIVE_MILLIAMPS_PER_CODE_AT_RANGE_0 = 0.125;
 
 	/**
 	 * Sensor IDs in the order a block holds their counts: green, IR, red (the
@@ -196,8 +256,93 @@ public class SensorMAX86176 extends SensorMAX86916 {
 	}
 	//--------- Channel info end --------------
 
+	/**
+	 * Green, IR and red drive codes and ranges from a stored payload's header
+	 * under PPG_FW_CONTROL, else null. See {@link #isLedDriveRecorded()}.
+	 */
+	private int[] ledDriveCodes = null;
+	private int[] ledRanges = null;
+
 	public SensorMAX86176(VerisenseDevice verisenseDevice) {
 		super(SENSORS.MAX86176, verisenseDevice);
+	}
+
+	/**
+	 * As {@link SensorMAX86916}, then, for a stored payload under PPG_FW_CONTROL
+	 * ({@link VerisenseDevice#isPpgFwControlActive()}), the LED drive at
+	 * packaging from header bytes 23..27. Those bytes mean that only then: with
+	 * the mode off they are 0, and before FW 2.02.000 they are not decoded. A
+	 * stream has no header, so it never has a drive to give.
+	 */
+	@Override
+	public void configBytesParse(ShimmerDevice shimmerDevice, byte[] configBytes, COMMUNICATION_TYPE commType) {
+		super.configBytesParse(shimmerDevice, configBytes, commType);
+
+		ledDriveCodes = null;
+		ledRanges = null;
+		if(commType==COMMUNICATION_TYPE.SD
+				&& shimmerDevice instanceof VerisenseDevice
+				&& ((VerisenseDevice) shimmerDevice).isPpgFwControlActive()) {
+			int ranges = configBytes[HEADER_INDEX_LED_RANGES] & 0xFF;
+			int[] codes = new int[HEADER_INDEX_LED_DRIVE_CODE_GREEN_IR_RED.length];
+			int[] rangesPerLed = new int[codes.length];
+			for(int i=0;i<codes.length;i++) {
+				codes[i] = configBytes[HEADER_INDEX_LED_DRIVE_CODE_GREEN_IR_RED[i]] & 0xFF;
+				rangesPerLed[i] = (ranges >> LED_RANGE_BIT_SHIFT_GREEN_IR_RED[i]) & 0x03;
+			}
+			ledDriveCodes = codes;
+			ledRanges = rangesPerLed;
+		}
+	}
+
+	/**
+	 * The MAX86176's LED current for a drive code and range: code x 0.125 mA x
+	 * (range + 1), where ranges 0..3 are 32, 64, 96 and 128 mA full scale.
+	 *
+	 * @param driveCode MEASm_DRVA_PA, 0..255
+	 * @param range MEASm_LED_RGE, 0..3
+	 * @return the current in mA
+	 */
+	public static double calculateLedDriveMilliamps(int driveCode, int range) {
+		return driveCode * LED_DRIVE_MILLIAMPS_PER_CODE_AT_RANGE_0 * (range + 1);
+	}
+
+	/**
+	 * @return true when this payload's header recorded the LED drive, which it
+	 *         does when PPG_FW_CONTROL is active
+	 *         ({@link VerisenseDevice#isPpgFwControlActive()}) in a stored payload
+	 *         from FW 2.02.000
+	 */
+	public boolean isLedDriveRecorded() {
+		return ledDriveCodes!=null;
+	}
+
+	/** @return the green LED's drive when the payload was packaged, mA, or NaN when {@link #isLedDriveRecorded()} is false */
+	public double getLedDriveMilliampsGreen() {
+		return getLedDriveMilliamps(0);
+	}
+
+	/** @return the IR LED's drive when the payload was packaged, mA, or NaN when {@link #isLedDriveRecorded()} is false */
+	public double getLedDriveMilliampsIr() {
+		return getLedDriveMilliamps(1);
+	}
+
+	/** @return the red LED's drive when the payload was packaged, mA, or NaN when {@link #isLedDriveRecorded()} is false */
+	public double getLedDriveMilliampsRed() {
+		return getLedDriveMilliamps(2);
+	}
+
+	/** @param ledIndex 0 green, 1 IR, 2 red, the order of header bytes 23..25 */
+	private double getLedDriveMilliamps(int ledIndex) {
+		if(!isLedDriveRecorded()) {
+			return Double.NaN;
+		}
+		return calculateLedDriveMilliamps(ledDriveCodes[ledIndex], ledRanges[ledIndex]);
+	}
+
+	/** @see VerisenseDevice#isPpgFwControlActive() */
+	public boolean isPpgFwControlActive() {
+		return (mShimmerDevice instanceof VerisenseDevice) && ((VerisenseDevice) mShimmerDevice).isPpgFwControlActive();
 	}
 
 	/** The device's firmware version is set before its sensor classes are created, so it picks the encoding */
@@ -269,18 +414,73 @@ public class SensorMAX86176 extends SensorMAX86916 {
 		return getSampleRate().configValue;
 	}
 
-	/** 25 Hz, or 200 Hz from FW 2.02.000 when PPG_SR is 0b010 or above */
+	/**
+	 * 25 Hz, or 200 Hz from FW 2.02.000 when PPG_SR is 0b010 or above. Under
+	 * PPG_FW_CONTROL ({@link #isPpgFwControlActive()}) it is PPG_SR / SMP_AVE,
+	 * {@link #calculateFwPpgRateHz(int, int)}: from a stored payload's header
+	 * bytes 21 and 22, or while streaming from operational config bytes 60 and
+	 * 59.
+	 */
 	@Override
 	public double getSamplingRateFreq() {
+		if(isPpgFwControlActive()) {
+			return calculateFwPpgRateHz(getPpgSrConfigValue(), getPpgSampleAverageConfigValue());
+		}
 		if(isSampleCountInBlock() && getPpgSrConfigValue()>=PPG_SR_FOR_200_HZ) {
 			return RATE_HZ_FAST;
 		}
 		return RATE_HZ_DEFAULT;
 	}
 
-	/** The most samples one block can hold at the current rate */
+	/**
+	 * The PPG_SR code the firmware runs under PPG_FW_CONTROL (firmware
+	 * algoHubStream_fwPpgRateForConfig): the one configured, stepped down a code
+	 * at a time, SMP_AVE kept, while the frame divider 32000 x SMP_AVE / PPG_SR
+	 * is no more than the {@link #FW_PPG_FRAME_CLOCKS_PER_FRAME} clocks a frame
+	 * takes. So PPG_SR 400 Hz and above, averaging 1 sample, run as 200 Hz, and
+	 * 1000 Hz averaging 4 runs as 800 Hz.
+	 * <p>
+	 * Predicting the rate from an operational config needs the step-down. A
+	 * stored payload's header byte 21 already holds the code the firmware ran,
+	 * which this returns unchanged.
+	 *
+	 * @param ppgSrCode PPG_SR, bits 4..2 of PPG_MODE_CONFIG2 (0..7)
+	 * @param smpAveCode SMP_AVE, bits 7..5 of PPG_FIFO_CONFIG (0..7)
+	 * @return the PPG_SR code run, 0..7
+	 */
+	public static int calculateFwPpgSrCodeRun(int ppgSrCode, int smpAveCode) {
+		int sr = ppgSrCode & 0x07;
+		int smpAve = FW_PPG_SMP_AVE[smpAveCode & 0x07];
+		// At code 0 the divider is 640 x SMP_AVE, which always fits
+		while(sr>0 && (FW_PPG_FRAME_CLOCK_HZ*smpAve)/FW_PPG_SR_HZ[sr]<=FW_PPG_FRAME_CLOCKS_PER_FRAME) {
+			sr--;
+		}
+		return sr;
+	}
+
+	/**
+	 * The id-4 rate under PPG_FW_CONTROL (DEV-1624): the rate PPG_SR names on the
+	 * first-generation AFE (50, 100, 200, 400, 800, 1000, 1600, 3200 Hz), after
+	 * the step-down in {@link #calculateFwPpgSrCodeRun(int, int)}, divided by the
+	 * samples SMP_AVE averages (1, 2, 4, 8, 16, then 32 for codes 5..7). So
+	 * 1.5625 to 200 Hz: PPG_SR code 0 (50 Hz) with SMP_AVE code 1 (2 samples) is
+	 * 25 Hz, and with SMP_AVE code 0 (1 sample) 50 Hz.
+	 *
+	 * @param ppgSrCode PPG_SR, bits 4..2 of PPG_MODE_CONFIG2 (0..7)
+	 * @param smpAveCode SMP_AVE, bits 7..5 of PPG_FIFO_CONFIG (0..7)
+	 * @return the rate in Hz
+	 */
+	public static double calculateFwPpgRateHz(int ppgSrCode, int smpAveCode) {
+		int sr = calculateFwPpgSrCodeRun(ppgSrCode, smpAveCode);
+		return ((double) FW_PPG_SR_HZ[sr]) / FW_PPG_SMP_AVE[smpAveCode & 0x07];
+	}
+
+	/**
+	 * The most samples one block can hold at the current rate: fewer above
+	 * 25 Hz, where the hub reads 8 frames per output sample
+	 */
 	public int getMaxSamplesPerBlock() {
-		return getSamplingRateFreq()==RATE_HZ_FAST? MAX_SAMPLES_PER_BLOCK_200_HZ:MAX_SAMPLES_PER_BLOCK;
+		return getSamplingRateFreq()>RATE_HZ_DEFAULT? MAX_SAMPLES_PER_BLOCK_200_HZ:MAX_SAMPLES_PER_BLOCK;
 	}
 
 	/**
