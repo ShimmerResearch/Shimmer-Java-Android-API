@@ -140,10 +140,15 @@ Two things are open, and neither has a known cause:
 - **`inStream` fails over BLE, intermittently:** in 4 of 8 runs at 256 Hz. The one run at
   51.2 Hz passed, which is too few to say the rate matters.
   - A run fails at its first in-stream request or not at all. The stream runs cleanly; the status
-    request, 2 s into the stream, gets no reply; the driver's next write then never returns; and
-    the link is lost about 30 s later. Because the driver's IO thread is held in that write, it
-    stops reading, so the stream looks as if it stopped. The unit answers again on the next
-    connection.
+    request, 2 s into the stream, gets no reply; and the driver's next write then never returns.
+    Because the driver's IO thread is held in that write, it stops reading, so the stream looks
+    as if it stopped. The unit answers again on the next connection.
+  - **The unit sends no reply at all, and no byte is lost.** With every received byte recorded
+    in one failing run: after the request was written, the unit sent 6,772 data packets and
+    nothing else, with every timestamp exactly one sample after the last, for 24.5 s, until the
+    test closed the link. In a passing run the ACK and the status (`FF 8A 71 ...`) arrive
+    between two packets 65 ms after the request. So the request either never reached the unit
+    or was ignored by it; the host cannot tell which.
   - When the first request is answered, every later one in that run is too.
   - Nothing in the host's logs tells a failing run from a passing one before the request: the
     same MTU (515), the same timings to within tens of milliseconds.
