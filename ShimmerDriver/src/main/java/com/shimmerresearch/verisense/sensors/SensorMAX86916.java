@@ -87,8 +87,19 @@ public class SensorMAX86916 extends SensorMAX86XXX {
 	protected int ppgLedAmplitudeRangeGreen = 0;
 	protected int ppgLedAmplitudeRangeBlue = 0;
 
+	/*
+	 * The LED and AGC settings below are operational config bytes 61..66 and 71
+	 * (OperationalConfigPayload.OP_CONFIG_BYTE_INDEX). Only byte 71 is read from
+	 * or written to the config by this class: 61..66 are not parsed, and a config
+	 * generated for writing carries the default config's values (40, 204, 204,
+	 * 30, 0, 10). On a second-generation Pulse+ (SR68-9/10) from FW 2.02.000 the
+	 * firmware reads them only under PPG_FW_CONTROL
+	 * (VerisenseDevice.isPpgFwControlActive(), DEV-1624), with the same meaning,
+	 * and clamps the currents to the MAX86176's 127.5 mA. A zero is used as zero.
+	 */
 	/**
-	 * Default LED pulse amplitude in mA
+	 * Default LED pulse amplitude in mA (byte 61, PPG_MA_DEFAULT). On a Pulse+
+	 * under PPG_FW_CONTROL, also the fixed current when the AGC is off.
 	 */
 	protected int ppgDefaultCurrentAllLedsMilliamps = 40;
 	/**
@@ -112,6 +123,7 @@ public class SensorMAX86916 extends SensorMAX86XXX {
 
 	/**
 	 * LED pilot (i.e., the IR channel) Pulse Amplitude while in proximity detection mode. Units are in mA.
+	 * Byte 66, PPG_MA_LED_PILOT: on a Pulse+ under PPG_FW_CONTROL, the IR current while off skin.
 	 */
 	protected int ppgProximityDetectionCurrentIrLedMilliamps = 10;
 
@@ -122,6 +134,14 @@ public class SensorMAX86916 extends SensorMAX86XXX {
 
 	protected PROX_DETECTION_MODE proximityDetectionMode = PROX_DETECTION_MODE.AUTO_GAIN_ON_PROX_DETECTION_ON_DRIVER;
 
+	/**
+	 * Byte 71, PROX_AGC_MODE, bits 1..0. On a second-generation Pulse+ under
+	 * PPG_FW_CONTROL (DEV-1624) the upper bits are ignored and the values mean: 0
+	 * fixed current, no AGC and no LED-off; 1 AGC, with green and red turned off
+	 * in software off skin, frames continuing at 25 Hz; 2 (or 3) AGC with the
+	 * MAX86176's own proximity mode, no frames at all off skin. See
+	 * OperationalConfigPayload.OP_CONFIG_BYTE_INDEX.PROX_AGC_MODE.
+	 */
 	public enum PROX_DETECTION_MODE implements ISensorConfig {
 			AUTO_GAIN_OFF_PROX_DETECTION_OFF("Auto-gain Off, Proximity Detection Off", 0),
 			AUTO_GAIN_ON_PROX_DETECTION_ON_DRIVER("Auto-gain Off, Proximity Detection - Driver Mode", 1),
