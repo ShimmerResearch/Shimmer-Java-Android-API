@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
 Runs the Java driver's hardware-in-the-loop (HIL) scenarios on every Shimmer in a rig file, over
-the PC's paired Bluetooth serial ports, and prints a pass/fail table. Exits 1 if anything did not pass.
+the PC's paired Bluetooth serial ports, or over BLE through the native library with -Transport ble,
+and prints a pass/fail table. Exits 1 if anything did not pass.
 
 .DESCRIPTION
 One-time setup is in tools/hil/README.md: pair each unit with this PC, list it in
@@ -16,6 +17,10 @@ Every scenario on every unit.
 .\tools\hil\run-java-hil.ps1 -Unit s3r-86f8 -Scenario inStream
 
 .EXAMPLE
+.\tools\hil\run-java-hil.ps1 -Transport ble -Unit s3r-86f8
+The same scenarios over BLE, through the native BLE library (shimmerble, DEV-1504).
+
+.EXAMPLE
 .\tools\hil\run-java-hil.ps1 -Report
 Before "Release Java API": the full run on this commit, recorded on GitHub as the commit status
 "java-hil". The release refuses to publish a commit without a passing one.
@@ -25,6 +30,9 @@ param(
     [ValidateSet('streamRest', 'midStreamSet', 'reconnectLoop', 'inStream', 'queueStress', 'rollover', 'idleStart', 'samplingRates')]
     [string[]]$Scenario = @('streamRest', 'midStreamSet', 'reconnectLoop', 'inStream', 'queueStress', 'rollover', 'idleStart', 'samplingRates'),
     [string[]]$Unit,
+    # classic: the paired Bluetooth serial port. ble: BLE through the native library (shimmerble).
+    [ValidateSet('classic', 'ble')]
+    [string]$Transport = 'classic',
     [double]$Rate = 256,
     [int]$Seconds = 30,
     # Link CRC to ask for; by default the driver's own default, as an app gets it.
@@ -67,8 +75,17 @@ foreach ($u in $units) {
     if (-not $u.type) { Fail "Unit $($u.name): give its type (Shimmer3 or Shimmer3R)." }
     if (-not $u.comPort) {
         $key = ($u.mac -replace '[:-]', '').ToUpper()
-        if (-not $ports.ContainsKey($key)) { Fail "Unit $($u.name) ($($u.mac)) is not paired with this PC: no Bluetooth serial port has its MAC. Pair it (README) or give comPort." }
-        $u | Add-Member -NotePropertyName comPort -NotePropertyValue $ports[$key] -Force
+        if ($ports.ContainsKey($key)) {
+            $u | Add-Member -NotePropertyName comPort -NotePropertyValue $ports[$key] -Force
+        }
+        elseif ($Transport -eq 'ble') {
+            # BLE finds the unit by a scan, so it needs no pairing and no port; this only labels the run.
+            $u | Add-Member -NotePropertyName comPort -NotePropertyValue 'BLE' -Force
+        }
+        else { Fail "Unit $($u.name) ($($u.mac)) is not paired with this PC: no Bluetooth serial port has its MAC. Pair it (README) or give comPort." }
+    }
+    if ($Transport -eq 'ble' -and ($u.mac -replace '[^0-9A-Fa-f]', '').Length -ne 12) {
+        Fail "Unit $($u.name): -Transport ble finds the unit by its MAC on Windows; give its full mac in the rig file (found '$($u.mac)')."
     }
 }
 
@@ -78,6 +95,7 @@ $commit = $null
 $githubRepo = $null
 if ($Report) {
     if ($PSBoundParameters.ContainsKey('Scenario') -or $Unit) { Fail '-Report needs every scenario on every unit in the rig; drop -Scenario and -Unit.' }
+    if ($Transport -ne 'classic') { Fail "-Report records the release gate, which is the run over Bluetooth Classic; drop -Transport $Transport." }
     $shaping = @('Rate', 'Seconds', 'Crc', 'MaxLossPercent', 'SkipBuild') | Where-Object { $PSBoundParameters.ContainsKey($_) }
     if ($shaping) { Fail "-Report runs with the default settings and a fresh build; drop $((@($shaping) | ForEach-Object { "-$_" }) -join ', ')." }
     $types = @($units | ForEach-Object { $_.type })
@@ -119,7 +137,7 @@ $outDir = Join-Path $PSScriptRoot ('out\' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 $reportDir = Join-Path $outDir 'reports'
 New-Item -ItemType Directory -Force $reportDir | Out-Null
 $sha = ((git -C $repo rev-parse --short HEAD) -join '').Trim()
-Write-Host "Java HIL: driver source $sha, JDK $(JavaMajor $env:JAVA_HOME) ($env:JAVA_HOME)"
+Write-Host "Java HIL: driver source $sha, JDK $(JavaMajor $env:JAVA_HOME) ($env:JAVA_HOME), transport $Transport"
 Write-Host "Results: $outDir"
 
 # --no-watch-fs: Gradle's file watcher can miss edits made through the real path of a junction,
@@ -153,11 +171,13 @@ foreach ($u in $units) {
     foreach ($s in $Scenario) {
         if ($runs++ -gt 0) { Start-Sleep -Seconds $SettleSeconds }
         $label = "$($u.name) $s"
-        Write-Host "Running $label on $($u.comPort)..." -NoNewline
+        Write-Host "Running $label on $(if ($Transport -eq 'ble') { 'BLE' } else { $u.comPort })..." -NoNewline
         $gradleArgs = @(':hilTest', '--no-watch-fs', '--console=plain', '--tests', "$testClass.$s",
             "-Phil.port=$($u.comPort)", "-Phil.mac=$($u.mac)", "-Phil.unit=$($u.name)", "-Phil.type=$($u.type)",
             "-Phil.rate=$Rate", "-Phil.seconds=$Seconds", "-Phil.maxLossPercent=$MaxLossPercent", "-Phil.outDir=$reportDir")
         if ($Crc) { $gradleArgs += "-Phil.crc=$Crc" }
+        if ($Transport -ne 'classic') { $gradleArgs += "-Phil.transport=$Transport" }
+        if ($Transport -eq 'ble' -and $u.bleName) { $gradleArgs += "-Phil.bleName=$($u.bleName)" }
         $safe = "$($u.name)_$s" -replace '[^\w.-]', '_'
         $log = Join-Path $outDir "$safe.console.txt"
         $timedOut = Invoke-Scenario $gradleArgs $ScenarioTimeoutSeconds $log
@@ -197,7 +217,7 @@ foreach ($r in $results) {
     }
 }
 $summary = [pscustomobject]@{
-    driver = $sha; rate = $Rate; seconds = $Seconds; crc = $(if ($Crc) { $Crc } else { 'driver default' })
+    driver = $sha; transport = $Transport; rate = $Rate; seconds = $Seconds; crc = $(if ($Crc) { $Crc } else { 'driver default' })
     settleSeconds = $SettleSeconds; results = $results
 }
 $summary | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $outDir 'summary.json')

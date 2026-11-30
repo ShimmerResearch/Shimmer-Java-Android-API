@@ -73,7 +73,8 @@ does `TimestampWrapsTest`, for the wrap count `rollover` relies on.
 
 ### What it does not test
 
-- BLE: on the PC it goes through the gRPC BLE server (`ShimmerGRPC`); not in v1.
+- BLE through the gRPC BLE server (`ShimmerGRPC`). BLE through the native library is covered by
+  `-Transport ble`, below.
 - Status the firmware pushes on its own (dock, undock, button press), which needs someone at the
   bench; the managed USB hub in `bench-tools/hub` could do that later.
 - The SD and file parsers, and the Android API's own Classic parser (the Android HIL covers that).
@@ -83,11 +84,55 @@ does `TimestampWrapsTest`, for the wrap count `rollover` relies on.
 | | Default | Option |
 |---|---|---|
 | Units | every unit in the rig file | `-Unit s3r-86f8` |
+| Transport | Bluetooth Classic, on the paired serial port | `-Transport ble`: BLE through the native library (see below) |
 | Scenarios | all eight (`rollover` alone streams 10 minutes a unit) | `-Scenario inStream` |
 | Sampling rate, stream duration | 256 Hz, 30 s | `-Rate 512`, `-Seconds 60` |
 | Link CRC | the driver's default (1 byte) | `-Crc off`, `-Crc 2` |
 | Pause between runs | 10 s | `-SettleSeconds 30` |
 | Record the result for the release gate | no | `-Report` (full run on a clean, pushed commit only) |
+
+## Over BLE, through the native library
+
+`-Transport ble` runs the same scenarios with one thing changed: `ShimmerPC` reaches the unit over
+BLE through the in-process native library (`shimmerble/`, DEV-1504) instead of its COM port. The
+device object, the protocol and every check are the same, so a difference between the two runs is a
+difference in the transport.
+
+```powershell
+.\tools\hil\run-java-hil.ps1 -Transport ble -Unit s3r-86f8 -Scenario streamRest
+```
+
+- **Every connect scans first**, for up to 10 s, as Consensys does: the library connects only to
+  a unit a scan has seen, and a scan result is good for one connection. A unit that isn't seen
+  fails the scenario with the reason. A unit some other host holds, over BLE or Classic, does
+  not advertise.
+- **The unit is found by its MAC** on Windows, so the rig entry needs the full `mac`. It needs no
+  pairing and no COM port for this. On macOS a scan gives no MAC, so the unit is found by the name
+  it advertises: a Shimmer3R's follows from its MAC (`Shimmer3R-2F31-BLE`), and any other unit's
+  goes in its rig entry as `bleName`.
+- **Reports** carry `"transport": "ble"` and `bleDevice`, the scan result connected to.
+- **`-Report` refuses it.** The release gate is the run over Bluetooth Classic.
+- **What it leaves out:** Consensys's own connect code (matching rows to scan results, a thread
+  per row, the BT | BLE switch), which sits above the driver in Shimmer-Advance-API and
+  ConsensysApps, and the obfuscated installer.
+
+The runner script is PowerShell. On a Mac, run a scenario by hand (see the end of this file) with
+`-Phil.transport=ble -Phil.port=BLE`, from Terminal and with `--no-daemon`: macOS stops a process
+that uses Bluetooth when the app that started it has no Bluetooth permission, and a Gradle daemon
+started from an IDE counts as that IDE.
+
+**Status, 2026-11-30: no scenario has passed over BLE yet.** The first run, `streamRest` on a
+Shimmer3R (LogAndStream v1.1.29) from a Mac, connected and read the unit's configuration, then
+failed when it wrote one:
+
+- the connect sequence's commands, all a few bytes long, were each answered;
+- the two 132-byte `SET_INFOMEM_COMMAND` writes were not: the second timed out after 5 s and the
+  driver dropped the link (the ACK logged for the first arrived in the same millisecond it was
+  sent, so it was probably the ACK of the `SET_RWC_COMMAND` before it);
+- afterwards the unit answered no command on three further BLE connections.
+
+The cause is not established. Until it is, a run over BLE can leave a unit unresponsive over BLE,
+so use one that is easy to power-cycle.
 
 ## One-time setup
 
