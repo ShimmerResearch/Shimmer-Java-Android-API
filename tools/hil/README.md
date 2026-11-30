@@ -121,18 +121,36 @@ The runner script is PowerShell. On a Mac, run a scenario by hand (see the end o
 that uses Bluetooth when the app that started it has no Bluetooth permission, and a Gradle daemon
 started from an IDE counts as that IDE.
 
-**Status, 2026-11-30: no scenario has passed over BLE yet.** The first run, `streamRest` on a
-Shimmer3R (LogAndStream v1.1.29) from a Mac, connected and read the unit's configuration, then
-failed when it wrote one:
+**Status, 2026-11-30.** Run by hand from a Mac on Shimmer3R units on LogAndStream v1.1.29, driver
+at `3b7c3afd`. The PowerShell runner's `-Transport ble` has not been run, and nothing has been run
+over BLE on Windows.
 
-- the connect sequence's commands, all a few bytes long, were each answered;
-- the two 132-byte `SET_INFOMEM_COMMAND` writes were not: the second timed out after 5 s and the
-  driver dropped the link (the ACK logged for the first arrived in the same millisecond it was
-  sent, so it was probably the ACK of the `SET_RWC_COMMAND` before it);
-- afterwards the unit answered no command on three further BLE connections.
+| Scenario | Over BLE, on unit B26C |
+|---|---|
+| `streamRest` (30 s at 256 Hz) | passed, no packet lost |
+| `reconnectLoop` (5 connects) | passed |
+| `samplingRates` (51.2, 256, 512 Hz) | passed |
+| `idleStart` | passed |
+| `queueStress` (306 status and 306 battery replies while streaming) | passed |
+| `inStream` | **failed, twice, the same way** |
+| `rollover`, `midStreamSet` | not run |
 
-The cause is not established. Until it is, a run over BLE can leave a unit unresponsive over BLE,
-so use one that is easy to power-cycle.
+Two things are open, and neither has a known cause:
+
+- **`inStream` fails over BLE.** The stream runs cleanly for 5 s. The first status request, 2 s
+  into the stream, gets no reply. When the directory request follows 3 s later, the stream stops,
+  and the link is lost at the next write. The unit answers again on the next connection. Over
+  Classic this scenario is part of the release gate. `queueStress` gets in-stream replies over
+  BLE, so they do work in general.
+- **A configuration write left one unit unresponsive.** In the very first run, on unit 2F31, the
+  second `SET_INFOMEM_COMMAND` got no ACK, the driver dropped the link, and the unit answered
+  nothing on three further BLE connections. In that run the configure began while the connect
+  sequence's last command (`SET_RWC_COMMAND`) was still waiting for its ACK; in the runs that
+  passed, that ACK had arrived first. The same write passed on B26C eight times, so its 132-byte
+  length is not the cause. The symptom is the one DEV-1246 describes.
+
+Until the second is understood, a run over BLE can leave a unit needing a power cycle, so use one
+that is easy to reach.
 
 ## One-time setup
 
