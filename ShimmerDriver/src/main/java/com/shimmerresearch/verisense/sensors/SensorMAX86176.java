@@ -35,8 +35,8 @@ import com.shimmerresearch.verisense.VerisenseDevice;
  * green, IR and red, in that order (3, 6 or 9 bytes). Each value is a SIGNED
  * 24-bit little-endian integer: the MAX86176's 20-bit two's-complement reading
  * with its FIFO tag stripped and the sign extended, so -524288 to 524287, and
- * exposure overflow reads full scale, 0x07FFFF (DEV-1619). All three channels
- * are on photodiode PD1.</li>
+ * exposure overflow reads full scale, 0x07FFFF (DEV-1619). Green is measured
+ * on photodiode PD1, IR and red on PD2.</li>
  * <li><b>Earlier firmware</b>: N samples of all three channels (9 bytes), with
  * no count. Any PPG enable bit, blue included, made the hub record all three,
  * so this class shows all three for such a recording whatever was enabled
@@ -89,7 +89,8 @@ public class SensorMAX86176 extends SensorMAX86916 {
 
 	/**
 	 * Sensor IDs in the order a block holds their counts: green, IR, red (the
-	 * hub's LED1, LED2, LED3 on PD1).
+	 * MAX86176's LED1, LED2, LED3; from FW 2.02.000 green is on photodiode PD1,
+	 * IR and red on PD2).
 	 */
 	public static final List<Integer> SENSOR_IDS_IN_BLOCK_ORDER = Collections.unmodifiableList(Arrays.asList(
 			Configuration.Verisense.SENSOR_ID.MAX86916_PPG_GREEN,
