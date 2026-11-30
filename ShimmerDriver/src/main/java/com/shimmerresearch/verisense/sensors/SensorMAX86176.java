@@ -34,7 +34,8 @@ import com.shimmerresearch.verisense.payloaddesign.AsmBinaryFileConstants.PAYLOA
  * <li><b>FW 2.02.000 and later</b>
  * ({@link VerisenseDevice#isPayloadDesignV15orAbove()}): a one-byte sample
  * count, then that many samples, each a value for every ENABLED channel of
- * green, IR and red, in that order (3, 6 or 9 bytes). Each value is a SIGNED
+ * green, IR and red, in that order (3, 6 or 9 bytes), or two values a channel
+ * with both photodiodes (6, 12 or 18 bytes, below). Each value is a SIGNED
  * 24-bit little-endian integer: the MAX86176's 20-bit two's-complement reading
  * with its FIFO tag stripped and the sign extended, so -524288 to 524287, and
  * exposure overflow reads full scale, 0x07FFFF (DEV-1619). Green is measured
@@ -71,6 +72,23 @@ import com.shimmerresearch.verisense.payloaddesign.AsmBinaryFileConstants.PAYLOA
  * ({@link #getLedDriveMilliampsGreen()} and the like). The AGC may have
  * stepped the drive during the payload.
  * <p>
+ * <b>Both photodiodes</b> (DEV-1629, {@link VerisenseDevice#isPpgBothPdsActive()}):
+ * the MAX86176 measures each LED on two photodiodes. From FW 2.02.000, with
+ * PPG_BOTH_PDS (operational config byte 4 bit 6, copied into a stored
+ * payload's header byte 29), each enabled colour carries both, two signed
+ * 24-bit values, first then second: green PD1 then PD3, IR PD2 then PD1, red
+ * PD2 then PD1 (6, 12 or 18 bytes a sample). The block carries no flag of its
+ * own: the bit says which layout it is. The first value of each pair is the
+ * one recorded without the bit, so it keeps its channel (PPG_Green, PPG_IR,
+ * PPG_Red), and the second gets a channel of its own, present only with the
+ * bit: {@link ObjectClusterSensorName#PPG_GREEN_PD3},
+ * {@link ObjectClusterSensorName#PPG_IR_PD1} and
+ * {@link ObjectClusterSensorName#PPG_RED_PD1}. The second photodiode is not
+ * regulated by the gain control, since both see the same LED pulse and only
+ * one can be held in range, so it can overflow and sit at full scale, 524287.
+ * A block holds fewer samples with the bit ({@link #getMaxSamplesPerBlock()}).
+ * It applies to the hub's PPG and to the firmware-controlled PPG alike.
+ * <p>
  * The configuration bytes are the first-generation ones (the firmware reads
  * PPG_SR from the same place), which is why this class extends
  * {@link SensorMAX86916}: parsing and generating them stays exactly as it was,
@@ -87,16 +105,38 @@ public class SensorMAX86176 extends SensorMAX86916 {
 	/** PPG_SR code (0b010) from which the hub runs at {@link #RATE_HZ_FAST} */
 	public static final int PPG_SR_FOR_200_HZ = 2;
 
-	/** The most samples a block holds: firmware NUM_ALGO_PPG_SAMPLES_PER_BLOCK */
+	/**
+	 * The most samples a block holds: firmware NUM_ALGO_PPG_SAMPLES_PER_BLOCK.
+	 * With both photodiodes a block may hold fewer: see
+	 * {@link #getMaxSamplesPerBlock()}.
+	 */
 	public static final int MAX_SAMPLES_PER_BLOCK = 32;
 	/** The most samples a 200 Hz block holds: firmware NUM_ALGO_PPG_200HZ_SAMPLES_PER_BLOCK */
 	public static final int MAX_SAMPLES_PER_BLOCK_200_HZ = 24;
 
+	/** One value: a signed (from FW 2.02.000) or unsigned 24-bit integer */
 	public static final int BYTES_PER_CHANNEL = 3;
 	/** Bytes a sample takes in a block without a sample count: always all three channels */
 	public static final int BYTES_PER_SAMPLE_ALL_CHANNELS = 3 * BYTES_PER_CHANNEL;
 	/** The sample-count byte that starts a block from FW 2.02.000 */
 	public static final int SAMPLE_COUNT_BYTES = 1;
+	/** Values a colour carries in a sample with PPG_BOTH_PDS: its first photodiode, then its second (DEV-1629) */
+	public static final int PHOTODIODES_PER_CHANNEL_BOTH_PDS = 2;
+
+	/**
+	 * A 25 Hz block's byte limit, 289: firmware ALGO_PPG_BLOCK_MAX_BYTES, a
+	 * count and {@link #MAX_SAMPLES_PER_BLOCK} samples of three values. Both
+	 * photodiodes keep to it, so they take fewer samples.
+	 */
+	public static final int MAX_BLOCK_BYTES = SAMPLE_COUNT_BYTES + MAX_SAMPLES_PER_BLOCK * BYTES_PER_SAMPLE_ALL_CHANNELS;
+	/** A 200 Hz block's byte limit, 217: firmware ALGO_PPG_200HZ_BLOCK_MAX_BYTES */
+	public static final int MAX_BLOCK_BYTES_200_HZ = SAMPLE_COUNT_BYTES + MAX_SAMPLES_PER_BLOCK_200_HZ * BYTES_PER_SAMPLE_ALL_CHANNELS;
+	/**
+	 * PPG frames in one hub output sample at 200 Hz: firmware
+	 * ALGO_HUB_PPG_FRAMES_PER_SAMPLE_200HZ. A 200 Hz block holds whole output
+	 * samples.
+	 */
+	public static final int FRAMES_PER_HUB_SAMPLE_200_HZ = 8;
 
 	/**
 	 * Stored payload header bytes 23, 24 and 25 (PAYLOAD_CONFIG8..10) under
@@ -121,7 +161,8 @@ public class SensorMAX86176 extends SensorMAX86916 {
 	/**
 	 * Sensor IDs in the order a block holds their counts: green, IR, red (the
 	 * MAX86176's LED1, LED2, LED3; from FW 2.02.000 green is on photodiode PD1,
-	 * IR and red on PD2).
+	 * IR and red on PD2). With PPG_BOTH_PDS each colour's two values are
+	 * together, its first photodiode then its second.
 	 */
 	public static final List<Integer> SENSOR_IDS_IN_BLOCK_ORDER = Collections.unmodifiableList(Arrays.asList(
 			Configuration.Verisense.SENSOR_ID.MAX86916_PPG_GREEN,
@@ -146,33 +187,63 @@ public class SensorMAX86176 extends SensorMAX86916 {
 			| Configuration.Verisense.SensorBitmap.MAX86916_PPG_BLUE;
 
 	public static class ObjectClusterSensorName {
+		/** Green on its first photodiode, PD1 (from FW 2.02.000), the one the gain control regulates */
 		public static final String PPG_GREEN = SensorMAX86916.ObjectClusterSensorName.MAX86916_PPG_GREEN;
+		/** IR on its first photodiode, PD2 (from FW 2.02.000), the one the gain control regulates */
 		public static final String PPG_IR = SensorMAX86XXX.ObjectClusterSensorNameCommon.MAX86XXX_PPG_IR;
+		/** Red on its first photodiode, PD2 (from FW 2.02.000), the one the gain control regulates */
 		public static final String PPG_RED = SensorMAX86XXX.ObjectClusterSensorNameCommon.MAX86XXX_PPG_RED;
+		/**
+		 * Green on its second photodiode, PD3: present only with PPG_BOTH_PDS
+		 * ({@link VerisenseDevice#isPpgBothPdsActive()}, DEV-1629). Not regulated
+		 * by the gain control, so it may sit at full scale, 524287.
+		 */
+		public static final String PPG_GREEN_PD3 = "PPG_Green_PD3";
+		/**
+		 * IR on its second photodiode, PD1: present only with PPG_BOTH_PDS
+		 * ({@link VerisenseDevice#isPpgBothPdsActive()}, DEV-1629). Not regulated
+		 * by the gain control, so it may sit at full scale, 524287.
+		 */
+		public static final String PPG_IR_PD1 = "PPG_IR_PD1";
+		/**
+		 * Red on its second photodiode, PD1: present only with PPG_BOTH_PDS
+		 * ({@link VerisenseDevice#isPpgBothPdsActive()}, DEV-1629). Not regulated
+		 * by the gain control, so it may sit at full scale, 524287.
+		 */
+		public static final String PPG_RED_PD1 = "PPG_Red_PD1";
 	}
 
 	public static class DatabaseChannelHandles {
 		public static final String MAX86176_PPG_GREEN = "MAX86176_PPG_Green";
 		public static final String MAX86176_PPG_IR = "MAX86176_PPG_IR";
 		public static final String MAX86176_PPG_RED = "MAX86176_PPG_Red";
+		public static final String MAX86176_PPG_GREEN_PD3 = "MAX86176_PPG_Green_PD3";
+		public static final String MAX86176_PPG_IR_PD1 = "MAX86176_PPG_IR_PD1";
+		public static final String MAX86176_PPG_RED_PD1 = "MAX86176_PPG_Red_PD1";
 	}
 
 	//--------- Sensor info start --------------
+	/*
+	 * Each colour lists both its channels, first photodiode then second, the
+	 * order a sample holds them. The channel map in force
+	 * (getChannelMapRef()) decides which a colour has: the second only with
+	 * PPG_BOTH_PDS.
+	 */
 	public static final SensorDetailsRef SENSOR_MAX86176_PPG_GREEN = createSensorDetailsRef(
-			Configuration.Verisense.SensorBitmap.MAX86916_PPG_GREEN, GuiLabelSensors.PPG_GREEN, ObjectClusterSensorName.PPG_GREEN);
+			Configuration.Verisense.SensorBitmap.MAX86916_PPG_GREEN, GuiLabelSensors.PPG_GREEN, ObjectClusterSensorName.PPG_GREEN, ObjectClusterSensorName.PPG_GREEN_PD3);
 	public static final SensorDetailsRef SENSOR_MAX86176_PPG_IR = createSensorDetailsRef(
-			Configuration.Verisense.SensorBitmap.MAX86XXX_PPG_IR, GuiLabelSensorsCommon.PPG_IR, ObjectClusterSensorName.PPG_IR);
+			Configuration.Verisense.SensorBitmap.MAX86XXX_PPG_IR, GuiLabelSensorsCommon.PPG_IR, ObjectClusterSensorName.PPG_IR, ObjectClusterSensorName.PPG_IR_PD1);
 	public static final SensorDetailsRef SENSOR_MAX86176_PPG_RED = createSensorDetailsRef(
-			Configuration.Verisense.SensorBitmap.MAX86XXX_PPG_RED, GuiLabelSensorsCommon.PPG_RED, ObjectClusterSensorName.PPG_RED);
+			Configuration.Verisense.SensorBitmap.MAX86XXX_PPG_RED, GuiLabelSensorsCommon.PPG_RED, ObjectClusterSensorName.PPG_RED, ObjectClusterSensorName.PPG_RED_PD1);
 
-	private static SensorDetailsRef createSensorDetailsRef(int sensorBitmap, String guiLabel, String objectClusterName) {
+	private static SensorDetailsRef createSensorDetailsRef(int sensorBitmap, String guiLabel, String firstPhotodiodeName, String secondPhotodiodeName) {
 		return new SensorDetailsRef(
 				sensorBitmap,
 				sensorBitmap,
 				guiLabel,
 				CompatibilityInfoForMaps.listOfCompatibleVersionInfoMAX86176,
 				Arrays.asList(GuiLabelConfigCommonMax86.MAX86XXX_PPG_RATE),
-				Arrays.asList(objectClusterName));
+				Arrays.asList(firstPhotodiodeName, secondPhotodiodeName));
 	}
 
 	public static final Map<Integer, SensorDetailsRef> SENSOR_MAP_REF;
@@ -194,6 +265,18 @@ public class SensorMAX86176 extends SensorMAX86916 {
 	public static final ChannelDetails CHANNEL_MAX86176_PPG_RED = createChannel(
 			ObjectClusterSensorName.PPG_RED, DatabaseChannelHandles.MAX86176_PPG_RED, CHANNEL_DATA_TYPE.INT24);
 
+	/**
+	 * FW 2.02.000 and later with PPG_BOTH_PDS (DEV-1629): each colour's second
+	 * photodiode, signed 24-bit like the first. Not gain-regulated, so a value
+	 * may sit at full scale, 524287.
+	 */
+	public static final ChannelDetails CHANNEL_MAX86176_PPG_GREEN_PD3 = createChannel(
+			ObjectClusterSensorName.PPG_GREEN_PD3, DatabaseChannelHandles.MAX86176_PPG_GREEN_PD3, CHANNEL_DATA_TYPE.INT24);
+	public static final ChannelDetails CHANNEL_MAX86176_PPG_IR_PD1 = createChannel(
+			ObjectClusterSensorName.PPG_IR_PD1, DatabaseChannelHandles.MAX86176_PPG_IR_PD1, CHANNEL_DATA_TYPE.INT24);
+	public static final ChannelDetails CHANNEL_MAX86176_PPG_RED_PD1 = createChannel(
+			ObjectClusterSensorName.PPG_RED_PD1, DatabaseChannelHandles.MAX86176_PPG_RED_PD1, CHANNEL_DATA_TYPE.INT24);
+
 	/** Earlier firmware: unsigned 24-bit, as recorded (see {@link #WARNING_COLUMNS_BEFORE_FW_2_02_000}) */
 	public static final ChannelDetails CHANNEL_MAX86176_PPG_GREEN_BEFORE_FW_2_02_000 = createChannel(
 			ObjectClusterSensorName.PPG_GREEN, DatabaseChannelHandles.MAX86176_PPG_GREEN, CHANNEL_DATA_TYPE.UINT24);
@@ -213,16 +296,23 @@ public class SensorMAX86176 extends SensorMAX86916 {
 				Arrays.asList(CHANNEL_TYPE.CAL, CHANNEL_TYPE.UNCAL));
 	}
 
+	/** FW 2.02.000 and later: each colour's first photodiode */
 	public static final Map<String, ChannelDetails> CHANNEL_MAP_REF = createChannelMap(
 			CHANNEL_MAX86176_PPG_RED, CHANNEL_MAX86176_PPG_IR, CHANNEL_MAX86176_PPG_GREEN);
+	/** FW 2.02.000 and later with PPG_BOTH_PDS: each colour's first photodiode, then its second */
+	public static final Map<String, ChannelDetails> CHANNEL_MAP_REF_BOTH_PDS = createChannelMap(
+			CHANNEL_MAX86176_PPG_RED, CHANNEL_MAX86176_PPG_RED_PD1,
+			CHANNEL_MAX86176_PPG_IR, CHANNEL_MAX86176_PPG_IR_PD1,
+			CHANNEL_MAX86176_PPG_GREEN, CHANNEL_MAX86176_PPG_GREEN_PD3);
+	/** Earlier firmware: the three columns as recorded */
 	public static final Map<String, ChannelDetails> CHANNEL_MAP_REF_BEFORE_FW_2_02_000 = createChannelMap(
 			CHANNEL_MAX86176_PPG_RED_BEFORE_FW_2_02_000, CHANNEL_MAX86176_PPG_IR_BEFORE_FW_2_02_000, CHANNEL_MAX86176_PPG_GREEN_BEFORE_FW_2_02_000);
 
-	private static Map<String, ChannelDetails> createChannelMap(ChannelDetails red, ChannelDetails ir, ChannelDetails green) {
+	private static Map<String, ChannelDetails> createChannelMap(ChannelDetails... channels) {
 		Map<String, ChannelDetails> aMap = new LinkedHashMap<String, ChannelDetails>();
-		aMap.put(ObjectClusterSensorName.PPG_RED, red);
-		aMap.put(ObjectClusterSensorName.PPG_IR, ir);
-		aMap.put(ObjectClusterSensorName.PPG_GREEN, green);
+		for(ChannelDetails channelDetails:channels) {
+			aMap.put(channelDetails.mObjectClusterName, channelDetails);
+		}
 		return Collections.unmodifiableMap(aMap);
 	}
 	//--------- Channel info end --------------
@@ -316,11 +406,50 @@ public class SensorMAX86176 extends SensorMAX86916 {
 		return (mShimmerDevice instanceof VerisenseDevice) && ((VerisenseDevice) mShimmerDevice).isPpgFwControlActive();
 	}
 
+	/** @see VerisenseDevice#isPpgBothPdsActive() */
+	public boolean isPpgBothPdsActive() {
+		return (mShimmerDevice instanceof VerisenseDevice) && ((VerisenseDevice) mShimmerDevice).isPpgBothPdsActive();
+	}
+
+	/** @return the values each enabled colour carries in a sample: 2 with PPG_BOTH_PDS ({@link #isPpgBothPdsActive()}), else 1 */
+	public int getPhotodiodesPerChannel() {
+		return isPpgBothPdsActive()? PHOTODIODES_PER_CHANNEL_BOTH_PDS:1;
+	}
+
+	/**
+	 * The channels each colour has under the firmware version and PPG_BOTH_PDS:
+	 * from FW 2.02.000 signed, with each colour's second photodiode too when
+	 * {@link #isPpgBothPdsActive()}; before it unsigned, as recorded.
+	 */
+	public Map<String, ChannelDetails> getChannelMapRef() {
+		if(!isSampleCountInBlock()) {
+			return CHANNEL_MAP_REF_BEFORE_FW_2_02_000;
+		}
+		return isPpgBothPdsActive()? CHANNEL_MAP_REF_BOTH_PDS:CHANNEL_MAP_REF;
+	}
+
 	/** The device's firmware version is set before its sensor classes are created, so it picks the encoding */
 	@Override
 	public void generateSensorMap() {
-		super.createLocalSensorMapWithCustomParser(SENSOR_MAP_REF,
-				isSampleCountInBlock()? CHANNEL_MAP_REF:CHANNEL_MAP_REF_BEFORE_FW_2_02_000);
+		super.createLocalSensorMapWithCustomParser(SENSOR_MAP_REF, getChannelMapRef());
+	}
+
+	/**
+	 * Give each colour the channels {@link #getChannelMapRef()} says it has now.
+	 * PPG_BOTH_PDS is read with the config, after this class's sensor map was
+	 * made, so each colour's second-photodiode channel is added or removed here
+	 * (DEV-1629). Only the channel lists change; whether each colour is enabled
+	 * is left as it is.
+	 */
+	public void updateChannelsForPhotodiodes() {
+		if(mSensorMap==null) {
+			return;
+		}
+		Map<String, ChannelDetails> channelMapRef = getChannelMapRef();
+		for(SensorDetails sensorDetails:mSensorMap.values()) {
+			sensorDetails.mListOfChannels.clear();
+			updateSensorDetailsWithChannels(sensorDetails, channelMapRef);
+		}
 	}
 
 	@Override
@@ -350,6 +479,10 @@ public class SensorMAX86176 extends SensorMAX86916 {
 	}
 
 	/**
+	 * Each colour gets the channels PPG_BOTH_PDS gives it
+	 * ({@link #updateChannelsForPhotodiodes()}): this runs whenever the config is
+	 * parsed, after GEN_CFG_3 is read.
+	 * <p>
 	 * Before FW 2.02.000 the hub recorded green, IR and red whenever any PPG
 	 * enable bit was set, blue included, so all three are shown as enabled for
 	 * such a recording. Only the channels' state in the sensor map changes: the
@@ -358,6 +491,8 @@ public class SensorMAX86176 extends SensorMAX86916 {
 	 */
 	@Override
 	public void handleSpecCasesAfterSensorMapUpdateFromEnabledSensors() {
+		updateChannelsForPhotodiodes();
+
 		if(isSampleCountInBlock() || mShimmerDevice==null) {
 			return;
 		}
@@ -398,9 +533,29 @@ public class SensorMAX86176 extends SensorMAX86916 {
 		return RATE_HZ_DEFAULT;
 	}
 
-	/** The most samples one block can hold at the current rate */
+	/**
+	 * The most samples one block can hold at the current rate and layout, as the
+	 * firmware caps it (algoHubStream_ppgBlockCap): {@link #MAX_SAMPLES_PER_BLOCK}
+	 * at 25 Hz and {@link #MAX_SAMPLES_PER_BLOCK_200_HZ} at 200 Hz, fewer where
+	 * that many would pass the block's byte limit ({@link #MAX_BLOCK_BYTES},
+	 * {@link #MAX_BLOCK_BYTES_200_HZ}), and at 200 Hz a whole number of hub
+	 * output samples ({@link #FRAMES_PER_HUB_SAMPLE_200_HZ}). Three values a
+	 * sample fill the limit exactly, so only both photodiodes
+	 * ({@link #isPpgBothPdsActive()}) take fewer: 32, 24 or 16 at 25 Hz and 24,
+	 * 16 or 8 at 200 Hz, for one, two or three colours.
+	 */
 	public int getMaxSamplesPerBlock() {
-		return getSamplingRateFreq()==RATE_HZ_FAST? MAX_SAMPLES_PER_BLOCK_200_HZ:MAX_SAMPLES_PER_BLOCK;
+		boolean is200Hz = getSamplingRateFreq()==RATE_HZ_FAST;
+		int maxSamples = is200Hz? MAX_SAMPLES_PER_BLOCK_200_HZ:MAX_SAMPLES_PER_BLOCK;
+		int bytesPerSample = getBytesPerSampleInBlock();
+		if(bytesPerSample>0) {
+			int maxBlockBytes = is200Hz? MAX_BLOCK_BYTES_200_HZ:MAX_BLOCK_BYTES;
+			maxSamples = Math.min(maxSamples, (maxBlockBytes - SAMPLE_COUNT_BYTES) / bytesPerSample);
+		}
+		if(is200Hz) {
+			maxSamples -= maxSamples % FRAMES_PER_HUB_SAMPLE_200_HZ;
+		}
+		return maxSamples;
 	}
 
 	/**
@@ -411,12 +566,18 @@ public class SensorMAX86176 extends SensorMAX86916 {
 		return !isSampleCountInBlock() || isSensorEnabled(sensorId);
 	}
 
-	/** Bytes one sample takes in a block: 3 for each channel it holds */
+	/** Bytes one colour takes in a sample: 3, or 6 with both photodiodes */
+	public int getBytesPerChannelInBlock() {
+		return BYTES_PER_CHANNEL * getPhotodiodesPerChannel();
+	}
+
+	/** Bytes one sample takes in a block: 3 for each channel it holds, or 6 with both photodiodes */
 	public int getBytesPerSampleInBlock() {
+		int bytesPerChannel = getBytesPerChannelInBlock();
 		int bytesPerSample = 0;
 		for(int sensorId:SENSOR_IDS_IN_BLOCK_ORDER) {
 			if(isChannelInBlock(sensorId)) {
-				bytesPerSample += BYTES_PER_CHANNEL;
+				bytesPerSample += bytesPerChannel;
 			}
 		}
 		return bytesPerSample;
@@ -447,19 +608,23 @@ public class SensorMAX86176 extends SensorMAX86916 {
 	 * One sample of a block, as the packet
 	 * {@link VerisenseDevice#buildMsgForSensorList} reads: the enabled channels
 	 * only, in this class's sensor map order (ascending sensor ID: red, IR,
-	 * green), where a block holds green, IR, red.
+	 * green), where a block holds green, IR, red. With both photodiodes each
+	 * colour's two values stay together, first then second, the order of its
+	 * channels.
 	 *
 	 * @param blockBytes the buffer holding the block
 	 * @param sampleStartIndex where the sample starts in it
-	 * @return 3 bytes for each enabled channel, in sensor map order
+	 * @return {@link #getBytesPerChannelInBlock()} bytes for each enabled
+	 *         channel, in sensor map order
 	 */
 	public byte[] getSamplePacketFromBlock(byte[] blockBytes, int sampleStartIndex) {
+		int bytesPerChannel = getBytesPerChannelInBlock();
 		Map<Integer, Integer> offsetInSample = new HashMap<Integer, Integer>();
 		int offset = 0;
 		for(int sensorId:SENSOR_IDS_IN_BLOCK_ORDER) {
 			if(isChannelInBlock(sensorId)) {
 				offsetInSample.put(sensorId, offset);
-				offset += BYTES_PER_CHANNEL;
+				offset += bytesPerChannel;
 			}
 		}
 
@@ -467,7 +632,7 @@ public class SensorMAX86176 extends SensorMAX86916 {
 		for(Entry<Integer, SensorDetails> entry:mSensorMap.entrySet()) {
 			Integer channelOffset = offsetInSample.get(entry.getKey());
 			if(channelOffset!=null && entry.getValue().isEnabled()) {
-				packet.write(blockBytes, sampleStartIndex + channelOffset, BYTES_PER_CHANNEL);
+				packet.write(blockBytes, sampleStartIndex + channelOffset, bytesPerChannel);
 			}
 		}
 		return packet.toByteArray();

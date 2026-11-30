@@ -71,10 +71,11 @@ public class OperationalConfigPayload extends AbstractPayload implements Seriali
 
 		/**
 		 * GEN_CFG_3. Bits 1..0 LED mode, bit 2 MAG_EN, bit 3 AMBIENT_LIGHT_EN, bit 4
-		 * SKIN_TEMP_EN, bit 5 ALGO_HUB_EN, bit 6 reserved, bit 7 PPG_FW_CONTROL
-		 * (see {@link OP_CONFIG_BIT_MASK#PPG_FW_CONTROL}). A stored payload's header
-		 * byte 29 is a copy of it. The driver models only bit 7 and bit 5 and
-		 * carries the rest through a read and write unchanged.
+		 * SKIN_TEMP_EN, bit 5 ALGO_HUB_EN, bit 6 PPG_BOTH_PDS (see
+		 * {@link OP_CONFIG_BIT_MASK#PPG_BOTH_PDS}), bit 7 PPG_FW_CONTROL (see
+		 * {@link OP_CONFIG_BIT_MASK#PPG_FW_CONTROL}). A stored payload's header byte
+		 * 29 is a copy of it. The driver models only bits 7, 6 and 5 and carries the
+		 * rest through a read and write unchanged.
 		 */
 		public static final int GEN_CFG_3 = 4;
 		/** @deprecated byte 4 is {@link #GEN_CFG_3} */
@@ -218,6 +219,20 @@ public class OperationalConfigPayload extends AbstractPayload implements Seriali
 		 * Earlier firmware ignores it. See VerisenseDevice.isPpgFwControlActive().
 		 */
 		public static final int PPG_FW_CONTROL	= 0x01 << 7;
+		/**
+		 * PPG_BOTH_PDS (DEV-1629): on a second-generation Pulse+ (SR68-9/10) from FW
+		 * 2.02.000, each enabled colour of the id-4 PPG block carries both of the
+		 * photodiodes the MAX86176 measures it on, two signed 24-bit values: first
+		 * the one the gain control regulates, the only one recorded without the bit
+		 * (green PD1, IR PD2, red PD2), then the other (green PD3, IR PD1, red PD1).
+		 * The second is not regulated and can overflow, which reads full scale,
+		 * 524287. It applies under the hub's algorithm and under
+		 * {@link #PPG_FW_CONTROL} alike, at 25 or 200 Hz, and a block then holds
+		 * fewer samples. Off by default. Earlier firmware ignores it: the bit was
+		 * PPG_VIA_HUB, reserved, and never written by a released host. See
+		 * VerisenseDevice.isPpgBothPdsActive().
+		 */
+		public static final int PPG_BOTH_PDS	= 0x01 << 6;
 		/** ALGO_HUB_EN: the MAX32674C algorithm's output (heart rate, SpO2) under sensor id 8 */
 		public static final int ALGO_HUB_EN	= 0x01 << 5;
 	}
