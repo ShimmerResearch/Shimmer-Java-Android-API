@@ -48,7 +48,10 @@ Design rules that matter when changing it:
 - **Device IDs are opaque strings**: the MAC address on Windows, a CoreBluetooth UUID on macOS
   (macOS never exposes MAC addresses). Devices are matched by advertised name, which also picks
   the BLE service (`BleUartProfile`).
-- **Writes are split to fit the negotiated MTU** (MTU minus 3 bytes per write).
+- **Writes are split to fit the negotiated MTU** (MTU minus 3 bytes per write). Before that,
+  `ByteCommunicationNativeBle` cuts each write to what the device's module takes: 20 bytes on a
+  Shimmer3R (`BleUartProfile.SHIMMER3R_MAX_WRITE`), whose IF820 on module firmware v1.4.16.16
+  never answers a single write of 64 bytes or more (DEV-1645).
 
 ## Build
 

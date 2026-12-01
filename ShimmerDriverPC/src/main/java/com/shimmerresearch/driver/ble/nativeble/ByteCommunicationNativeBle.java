@@ -1,5 +1,7 @@
 package com.shimmerresearch.driver.ble.nativeble;
 
+import java.util.Arrays;
+
 import com.shimmerresearch.bluetooth.ShimmerBluetooth.BT_CRC_MODE;
 import com.shimmerresearch.driver.ShimmerObject;
 import com.shimmerresearch.driverUtilities.UtilShimmer;
@@ -40,6 +42,8 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 
 	private BleCentral mCentral;
 	private volatile long mHandle = 0;
+	/** The most bytes the device's module takes in one write, from its profile. */
+	private volatile int mMaxWrite = Integer.MAX_VALUE;
 	private volatile boolean mIsOpened = false;
 	/** Set when the link drops while open; reads, writes and byte counts then fail. */
 	private volatile String mLinkLostReason = null;
@@ -89,6 +93,7 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		if (profile == null || !profile.isShimmer3Family()) {
 			throw new SerialPortException(mDeviceName, "openPort()", "not a Shimmer3 or Shimmer3R BLE name");
 		}
+		mMaxWrite = profile.maxWrite;
 		clearBuffer();
 		mLinkLostReason = null;
 		try {
@@ -196,7 +201,17 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 			throw new SerialPortException(mDeviceName, "writeBytes()", "port not opened");
 		}
 		try {
-			mCentral.write(handle, buffer);
+			// In pieces the device's module takes, in order; the firmware reads them as one stream,
+			// as it reads Bluetooth Classic. A Shimmer3R's IF820 on module firmware v1.4.16.16 never
+			// answers a write of 64 bytes or more (DEV-1645).
+			int most = Math.max(1, mMaxWrite);
+			if (buffer.length <= most) {
+				mCentral.write(handle, buffer);
+			} else {
+				for (int from = 0; from < buffer.length; from += most) {
+					mCentral.write(handle, Arrays.copyOfRange(buffer, from, Math.min(buffer.length, from + most)));
+				}
+			}
 			return true;
 		} catch (NativeBleException e) {
 			throw new SerialPortException(mDeviceName, "writeBytes()", e.getMessage());
