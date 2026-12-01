@@ -382,6 +382,12 @@ async fn open_link(
     notify: Uuid,
     withheld: &AtomicBool,
 ) -> Result<()> {
+    // TEMPORARY (not for commit): SHIMMERBLE_WRITE_CHAR names another characteristic of the same
+    // service to write to, e.g. the Shimmer3R's acknowledged one, CA101 (DEV-1622).
+    let write = match std::env::var("SHIMMERBLE_WRITE_CHAR").ok().filter(|v| !v.is_empty()) {
+        Some(v) => Uuid::parse_str(&v).map_err(|e| BleError(format!("SHIMMERBLE_WRITE_CHAR: {}", e)))?,
+        None => write,
+    };
     let (write_char, notify_char) = loop {
         if !peripheral.is_connected().await? {
             peripheral.connect().await?;
@@ -486,6 +492,36 @@ async fn open_link(
                 }
             }
         });
+    }
+
+    // TEMPORARY (not for commit): SHIMMERBLE_READ_NAME_MS=8880 reads the GAP Device Name (0x2A00)
+    // that many ms after the link is up, as macOS does on its own, and traces whether the unit
+    // answers (DEV-1622). Several times can be given, comma-separated.
+    if let Ok(times) = std::env::var("SHIMMERBLE_READ_NAME_MS") {
+        let times: Vec<u64> = times.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        if !times.is_empty() {
+            let reader = peripheral.clone();
+            tokio::spawn(async move {
+                let name_uuid = Uuid::from_u128(0x00002a00_0000_1000_8000_00805f9b34fb);
+                let start = std::time::Instant::now();
+                for at in times {
+                    let wait = Duration::from_millis(at).saturating_sub(start.elapsed());
+                    tokio::time::sleep(wait).await;
+                    let ch = reader.characteristics().into_iter().find(|c| c.uuid == name_uuid);
+                    let Some(ch) = ch else {
+                        trace(&format!("READ_NAME at {} ms: Device Name characteristic not visible on this platform", at));
+                        continue;
+                    };
+                    trace(&format!("READ_NAME_BEGIN at {} ms after connect", start.elapsed().as_millis()));
+                    let t = std::time::Instant::now();
+                    match tokio::time::timeout(Duration::from_secs(15), reader.read(&ch)).await {
+                        Ok(Ok(v)) => trace(&format!("READ_NAME_END answered after {} ms: {:?}", t.elapsed().as_millis(), String::from_utf8_lossy(&v))),
+                        Ok(Err(e)) => trace(&format!("READ_NAME_END error after {} ms: {}", t.elapsed().as_millis(), e)),
+                        Err(_) => trace("READ_NAME_END NO ANSWER within 15000 ms"),
+                    }
+                }
+            });
+        }
     }
 
     let pump_shared = shared.clone();

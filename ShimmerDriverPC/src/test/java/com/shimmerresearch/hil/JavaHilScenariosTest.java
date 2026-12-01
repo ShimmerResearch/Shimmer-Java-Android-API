@@ -136,6 +136,9 @@ public class JavaHilScenariosTest {
 					boolean ok;
 					if ("stop".equals(cmd)) {
 						ok = s.call("probe stopStreaming", 10000, d::stopStreaming) && s.waitFor(() -> !d.isStreaming(), 3000);
+						// The driver marks a stop done when its write returns, without the ACK: hold the
+						// link so the raw log shows whether the unit really ACKed and stopped.
+						Thread.sleep(2000);
 					} else if ("battery".equals(cmd)) {
 						ok = s.call("probe readBattery", 10000, d::readBattery) && s.waitFor(() -> d.batteryReadings() > batt, 3000);
 					} else if ("dir".equals(cmd)) {
