@@ -83,6 +83,42 @@ public class API_00053_ByteCommunicationNativeBleTest {
 		assertArrayEquals(new byte[] { 0x01 }, mRadio.written.get(0));
 	}
 
+	/**
+	 * DEV-1645: a Shimmer3R's IF820 on module firmware v1.4.16.16 never answers a write of 64 bytes
+	 * or more, so a 132-byte SET_INFOMEM goes in pieces of 20, in order.
+	 */
+	@Test
+	public void aShimmer3rWriteGoesInPiecesItsModuleTakes() throws Exception {
+		assertTrue(BleUartProfile.SHIMMER3R_MAX_WRITE < 64);
+		mTransport.openPort();
+		byte[] setInfomem = new byte[132];
+		setInfomem[0] = (byte) 0x8C;
+		setInfomem[1] = (byte) 128;
+		for (int i = 4; i < setInfomem.length; i++) {
+			setInfomem[i] = (byte) i;
+		}
+		assertTrue(mTransport.writeBytes(setInfomem));
+
+		assertEquals(7, mRadio.written.size());
+		java.io.ByteArrayOutputStream joined = new java.io.ByteArrayOutputStream();
+		for (int i = 0; i < mRadio.written.size(); i++) {
+			byte[] piece = mRadio.written.get(i);
+			assertEquals(i < 6 ? 20 : 12, piece.length);
+			joined.write(piece);
+		}
+		assertArrayEquals(setInfomem, joined.toByteArray());
+	}
+
+	@Test
+	public void aShimmer3WriteGoesWhole() throws Exception {
+		assertEquals(Integer.MAX_VALUE, BleUartProfile.SHIMMER3.maxWrite);
+		ByteCommunicationNativeBle shimmer3 = new ByteCommunicationNativeBle(ID, "Shimmer3-6217", mCentral);
+		shimmer3.openPort();
+		assertTrue(shimmer3.writeBytes(new byte[132]));
+		assertEquals(1, mRadio.written.size());
+		assertEquals(132, mRadio.written.get(0).length);
+	}
+
 	@Test
 	public void aReadTimesOutWithoutTakingWhatHasArrived() throws Exception {
 		mTransport.openPort();
