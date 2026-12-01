@@ -107,6 +107,56 @@ public class JavaHilScenariosTest {
 		logStart = device.logSize();
 	}
 
+	/**
+	 * TEMPORARY (not for commit): which first command, sent a set time into a stream over BLE, goes
+	 * unanswered. hil.probeCmd = status | battery | dir | stop; hil.probeDelayMs; hil.probeRuns.
+	 */
+	@Test
+	public void probeFirstWrite() throws Exception {
+		String port = arg("port", null);
+		assumeTrue(port != null);
+		String cmd = arg("probeCmd", "status");
+		int delayMs = arg("probeDelayMs", 2000);
+		int runs = arg("probeRuns", 6);
+		int answered = 0;
+		for (int i = 1; i <= runs; i++) {
+			HilSession s = new HilSession(port, arg("mac", ""), arg("type", "Shimmer3"), true, arg("bleName", ""), null);
+			String result;
+			try {
+				if (!s.connect(30000) || !s.configureAccelOnly(Double.parseDouble(arg("probeRate", "256")), 20000)) {
+					result = "SETUP_FAILED " + s.connectFailure;
+				} else if (!s.startStreaming(10000)) {
+					result = "START_FAILED";
+				} else {
+					Thread.sleep(delayMs);
+					HilShimmerPC d = s.device;
+					int status = d.statusesDecoded();
+					int batt = d.batteryReadings();
+					int dir = d.inStreamReplies("DIR");
+					boolean ok;
+					if ("stop".equals(cmd)) {
+						ok = s.call("probe stopStreaming", 10000, d::stopStreaming) && s.waitFor(() -> !d.isStreaming(), 3000);
+					} else if ("battery".equals(cmd)) {
+						ok = s.call("probe readBattery", 10000, d::readBattery) && s.waitFor(() -> d.batteryReadings() > batt, 3000);
+					} else if ("dir".equals(cmd)) {
+						ok = s.call("probe readDirectoryName", 10000, d::readDirectoryName) && s.waitFor(() -> d.inStreamReplies("DIR") > dir, 3000);
+					} else {
+						ok = s.call("probe readStatus", 10000, d::readStatusLogAndStream) && s.waitFor(() -> d.statusesDecoded() > status, 3000);
+					}
+					result = ok ? "ANSWERED" : "NO_REPLY";
+					if (ok) {
+						answered++;
+					}
+				}
+			} finally {
+				s.close();
+			}
+			System.out.println("PROBE " + cmd + "@" + delayMs + "ms run " + i + ": " + result);
+			Thread.sleep(8000);
+		}
+		System.out.println("PROBE_TOTAL " + cmd + "@" + delayMs + "ms answered " + answered + " of " + runs);
+	}
+
 	@After
 	public void end() {
 		if (session == null) {

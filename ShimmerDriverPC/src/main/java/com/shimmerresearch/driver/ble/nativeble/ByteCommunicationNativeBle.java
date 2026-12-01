@@ -196,7 +196,9 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 			throw new SerialPortException(mDeviceName, "writeBytes()", "port not opened");
 		}
 		try {
+			raw("TX_BEGIN", buffer);
 			mCentral.write(handle, buffer);
+			raw("TX_DONE", buffer);
 			return true;
 		} catch (NativeBleException e) {
 			throw new SerialPortException(mDeviceName, "writeBytes()", e.getMessage());
@@ -244,7 +246,32 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		}
 	}
 
+	// TEMPORARY (not for commit): every byte in and out, with the time, to the file hil.bleRawLog names
+	private static final java.io.PrintWriter RAW = openRaw();
+	private static java.io.PrintWriter openRaw() {
+		String f = System.getProperty("hil.bleRawLog");
+		try {
+			return f == null ? null : new java.io.PrintWriter(new java.io.FileWriter(f, true), true);
+		} catch (java.io.IOException e) {
+			return null;
+		}
+	}
+	private static void raw(String what, byte[] data) {
+		if (RAW != null) {
+			StringBuilder sb = new StringBuilder();
+			if (data != null) {
+				for (byte b : data) {
+					sb.append(String.format("%02X", b & 0xFF));
+				}
+			}
+			synchronized (RAW) {
+				RAW.println(System.currentTimeMillis() + " " + what + " " + (data == null ? 0 : data.length) + " " + sb);
+			}
+		}
+	}
+
 	private void append(byte[] data) {
+		raw("RX", data);
 		synchronized (mLock) {
 			if (mCount + data.length > mBuffer.length) {
 				int newLength = mBuffer.length;
@@ -285,6 +312,7 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		@Override
 		public void onDisconnected(String reason) {
 			mUtil.consolePrintLn("BLE link to " + mDeviceName + " lost: " + reason);
+			raw("LINK_LOST", null);
 			mHandle = 0;
 			if (mIsOpened) {
 				mLinkLostReason = reason==null || reason.isEmpty() ? "disconnected" : reason;

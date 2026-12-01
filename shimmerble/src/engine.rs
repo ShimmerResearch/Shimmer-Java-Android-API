@@ -25,6 +25,18 @@ use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+// TEMPORARY (not for commit): DEV-1622 diagnosis. SHIMMERBLE_TRACE names a file that gets each
+// write's timing; SHIMMERBLE_WRITE_TYPE=with forces write with response.
+pub fn trace(msg: &str) {
+    if let Ok(path) = std::env::var("SHIMMERBLE_TRACE") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            let _ = writeln!(f, "{} {}", ms, msg);
+        }
+    }
+}
+
 /// Smallest ATT payload every BLE link supports (default MTU of 23, minus the 3-byte header).
 const MIN_WRITE_CHUNK: usize = 20;
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -307,7 +319,12 @@ impl BleCore {
         let chunk = (peripheral.mtu() as usize).saturating_sub(3).max(MIN_WRITE_CHUNK);
         self.rt.block_on(async {
             for part in data.chunks(chunk) {
-                peripheral.write(&write_char, part, write_type).await?;
+                let hex: String = part.iter().take(8).map(|b| format!("{:02X}", b)).collect();
+                trace(&format!("WRITE_BEGIN {:?} len={} {}", write_type, part.len(), hex));
+                let t = std::time::Instant::now();
+                let r = peripheral.write(&write_char, part, write_type).await;
+                trace(&format!("WRITE_END {:?} len={} {} after {} ms ok={}", write_type, part.len(), hex, t.elapsed().as_millis(), r.is_ok()));
+                r?;
             }
             Ok(())
         })
@@ -418,11 +435,13 @@ async fn open_link(
             (_, None) => return err(format!("notify characteristic {} not found in service {}", notify, service)),
         }
     };
-    let write_type = if write_char.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE) {
+    let force_with = std::env::var("SHIMMERBLE_WRITE_TYPE").map(|v| v == "with").unwrap_or(false);
+    let write_type = if write_char.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE) && !force_with {
         WriteType::WithoutResponse
     } else {
         WriteType::WithResponse
     };
+    trace(&format!("CONNECTED write props={:?} notify props={:?} using {:?} mtu={}", write_char.properties, notify_char.properties, write_type, peripheral.mtu()));
 
     // Take the stream before subscribing so the first notification cannot be missed.
     let mut notifications = peripheral.notifications().await?;
@@ -431,8 +450,19 @@ async fn open_link(
     // btleplug on Windows subscribes with indications whenever they are offered, and a Shimmer3
     // cannot sustain 51.2 Hz over them at Windows' default interval; ask for a shorter one (see
     // winrt_link). The link works without it, more slowly, so a failure does not fail the connection.
+    // TEMPORARY (not for commit): SHIMMERBLE_WIN_LINK=throughput|balanced|power asks for those
+    // parameters on any link, and the interval Windows then gives it is traced (DEV-1622).
     #[cfg(target_os = "windows")]
-    let fast_link = if notify_char.properties.contains(CharPropFlags::INDICATE) {
+    let win_link = std::env::var("SHIMMERBLE_WIN_LINK").ok().filter(|v| !v.is_empty());
+    #[cfg(target_os = "windows")]
+    let fast_link = if let Some(kind) = win_link.as_deref() {
+        let r = crate::winrt_link::request(u64::from(peripheral.address()), kind).await;
+        trace(&format!("WIN_LINK requested {} ok={}", kind, r.is_ok()));
+        if let Err(reason) = &r {
+            trace(&format!("WIN_LINK request failed: {}", reason));
+        }
+        r.ok()
+    } else if notify_char.properties.contains(CharPropFlags::INDICATE) {
         match crate::winrt_link::request_throughput(u64::from(peripheral.address())).await {
             Ok(link) => Some(link),
             Err(reason) => {
@@ -443,6 +473,20 @@ async fn open_link(
     } else {
         None
     };
+
+    #[cfg(target_os = "windows")]
+    {
+        let address = u64::from(peripheral.address());
+        tokio::spawn(async move {
+            for wait_ms in [0u64, 1000, 3000, 10000] {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                match crate::winrt_link::connection_interval_ms(address).await {
+                    Ok(ms) => trace(&format!("WIN_LINK interval now {} ms", ms)),
+                    Err(e) => trace(&format!("WIN_LINK interval unknown: {}", e)),
+                }
+            }
+        });
+    }
 
     let pump_shared = shared.clone();
     let pump = tokio::spawn(async move {

@@ -35,12 +35,36 @@ impl Drop for FastLink {
 
 /// Requests Windows' throughput-optimized parameters (15 ms interval) on the link to `address`.
 pub async fn request_throughput(address: u64) -> Result<FastLink, String> {
+    request(address, "throughput").await
+}
+
+/// TEMPORARY (not for commit): DEV-1622 diagnosis. The interval Windows has given the link to
+/// `address`, in ms, read back through GetConnectionParameters (Windows 11).
+pub async fn connection_interval_ms(address: u64) -> Result<f32, String> {
     let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
         .map_err(|e| format!("open device: {}", e))?
         .into_future()
         .await
         .map_err(|e| format!("open device: {}", e))?;
-    let parameters = BluetoothLEPreferredConnectionParameters::ThroughputOptimized().map_err(|e| e.to_string())?;
+    let p = device.GetConnectionParameters().map_err(|e| format!("parameters: {}", e))?;
+    let interval = p.ConnectionInterval().map_err(|e| e.to_string())?;
+    let _ = device.Close();
+    Ok(f32::from(interval) * 1.25)
+}
+
+/// TEMPORARY (not for commit): as request_throughput, for "throughput", "balanced" or "power".
+pub async fn request(address: u64, kind: &str) -> Result<FastLink, String> {
+    let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
+        .map_err(|e| format!("open device: {}", e))?
+        .into_future()
+        .await
+        .map_err(|e| format!("open device: {}", e))?;
+    let parameters = match kind {
+        "balanced" => BluetoothLEPreferredConnectionParameters::Balanced(),
+        "power" => BluetoothLEPreferredConnectionParameters::PowerOptimized(),
+        _ => BluetoothLEPreferredConnectionParameters::ThroughputOptimized(),
+    }
+    .map_err(|e| e.to_string())?;
     let request = device.RequestPreferredConnectionParameters(&parameters).map_err(|e| format!("request: {}", e))?;
     let status = request.Status().map_err(|e| format!("request status: {}", e))?;
     if status != BluetoothLEPreferredConnectionParametersRequestStatus::Success {
