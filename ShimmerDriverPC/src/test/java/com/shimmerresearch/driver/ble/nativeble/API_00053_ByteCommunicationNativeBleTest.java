@@ -194,6 +194,74 @@ public class API_00053_ByteCommunicationNativeBleTest {
 		assertTrue(mRadio.written.isEmpty());
 	}
 
+	/** The macOS stream-start wait (DEV-1622), shortened so the tests run quickly */
+	private static final int SETTLE_MS = 400;
+	private static final byte START_STREAMING = 0x07;
+	private static final byte START_SDBT = 0x70;
+
+	private long timedWrite(byte... data) throws Exception {
+		long start = System.nanoTime();
+		mTransport.writeBytes(data);
+		return (System.nanoTime() - start) / 1000000L;
+	}
+
+	@Test
+	public void aStreamStartRightAfterTheHandshakeIsHeldUntilTheLinkHasBeenQuiet() throws Exception {
+		mTransport.setStreamStartSettleMs(SETTLE_MS);
+		mTransport.openPort();
+		timedWrite((byte) 0x01);
+		long held = timedWrite(START_STREAMING);
+		assertTrue("held " + held + " ms", held >= SETTLE_MS - 50 && held < SETTLE_MS + 500);
+		assertArrayEquals(new byte[] { START_STREAMING }, mRadio.written.get(1));
+	}
+
+	@Test
+	public void aLogAndStreamStartIsHeldToo() throws Exception {
+		mTransport.setStreamStartSettleMs(SETTLE_MS);
+		mTransport.openPort();
+		timedWrite((byte) 0x01);
+		long held = timedWrite(START_SDBT);
+		assertTrue("held " + held + " ms", held >= SETTLE_MS - 50);
+	}
+
+	@Test
+	public void aStreamStartAfterTheLinkHasBeenQuietIsNotHeld() throws Exception {
+		mTransport.setStreamStartSettleMs(SETTLE_MS);
+		mTransport.openPort();
+		timedWrite((byte) 0x01);
+		Thread.sleep(SETTLE_MS + 100);
+		long held = timedWrite(START_STREAMING);
+		assertTrue("held " + held + " ms", held < 100);
+	}
+
+	@Test
+	public void onceTheLinkHasBeenQuietLaterStartsAreNotHeld() throws Exception {
+		mTransport.setStreamStartSettleMs(SETTLE_MS);
+		mTransport.openPort();
+		Thread.sleep(SETTLE_MS + 100);
+		timedWrite(START_STREAMING);
+		timedWrite((byte) 0x20);
+		long held = timedWrite(START_STREAMING);
+		assertTrue("held " + held + " ms", held < 100);
+	}
+
+	@Test
+	public void otherCommandsAreNeverHeld() throws Exception {
+		mTransport.setStreamStartSettleMs(SETTLE_MS);
+		mTransport.openPort();
+		long held = timedWrite((byte) 0x01) + timedWrite((byte) 0x03) + timedWrite((byte) 0x20);
+		assertTrue("held " + held + " ms", held < 100);
+	}
+
+	@Test
+	public void withNoSettleTimeAStreamStartIsNeverHeld() throws Exception {
+		mTransport.setStreamStartSettleMs(0);
+		mTransport.openPort();
+		timedWrite((byte) 0x01);
+		long held = timedWrite(START_STREAMING);
+		assertTrue("held " + held + " ms", held < 100);
+	}
+
 	@Test
 	public void aNameThatIsNotAShimmerIsRefused() throws Exception {
 		ByteCommunicationNativeBle verisense = new ByteCommunicationNativeBle(ID, "Verisense-190226016F14", mCentral);

@@ -32,6 +32,24 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	private static final int STREAM_STOP_TIMEOUT_MS = 3000;
 	private static final int INITIAL_BUFFER_SIZE = 4096;
 
+	/**
+	 * TEMPORARY, until DEV-1622 is fixed in the Shimmer3R firmware: on macOS, how long the link must
+	 * have carried no writes before a stream may start.
+	 * <p>
+	 * Some seconds after each connection, macOS reads the device's GAP Device Name by itself. While
+	 * streaming at 256 Hz, the Shimmer3R leaves that read unanswered about half the time; macOS then
+	 * holds every later write, the stop included, and drops the link 30 s later. PacketLogger
+	 * captures (DEV-1622) show macOS sending the read once the app has written nothing for about
+	 * 1.1 s, on a tick about 1.05 s apart: always 1.10-2.06 s after the last write of the handshake.
+	 * So once the link has gone this long without a write, the read has been sent and answered
+	 * while the device was idle, and a stream can start safely.
+	 * <p>
+	 * The driver starts its ACK timer (5 s when not streaming) before it writes, so this wait,
+	 * never longer than this value, leaves the ACK enough time.
+	 */
+	static final int MACOS_STREAM_START_SETTLE_MS = 2500;
+	private static final boolean IS_MACOS = System.getProperty("os.name", "").toLowerCase().startsWith("mac");
+
 	private final String mDeviceId;
 	private final String mDeviceName;
 	/** Null for the shared {@link BleCentral#getDefault()}; tests pass one over a fake radio. */
@@ -49,6 +67,14 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	private byte[] mBuffer = new byte[INITIAL_BUFFER_SIZE];
 	private int mStart = 0;
 	private int mCount = 0;
+
+	/** See {@link #MACOS_STREAM_START_SETTLE_MS}; 0 turns the wait off, as on Windows. */
+	private int mStreamStartSettleMs = IS_MACOS ? MACOS_STREAM_START_SETTLE_MS : 0;
+	/** When the link came up or was last written to (System.nanoTime()), guarded by mWriteLock. */
+	private long mLastWriteNanos;
+	/** Whether the link has gone mStreamStartSettleMs without a write since it came up. */
+	private boolean mSettled;
+	private final Object mWriteLock = new Object();
 
 	/** @param device a scan result for the device */
 	public ByteCommunicationNativeBle(BleScanResult device) {
@@ -68,6 +94,11 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 
 	public String getDeviceName() {
 		return mDeviceName;
+	}
+
+	/** For tests: sets the stream-start wait, which otherwise depends on the OS. */
+	void setStreamStartSettleMs(int ms) {
+		mStreamStartSettleMs = ms;
 	}
 
 	/** The negotiated ATT MTU, or 0 when not connected. */
@@ -94,6 +125,10 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		try {
 			mCentral = mCentralToUse!=null ? mCentralToUse : BleCentral.getDefault();
 			mHandle = mCentral.connect(mDeviceId, profile, CONNECT_TIMEOUT_MS, new LinkListener());
+			synchronized (mWriteLock) {
+				mLastWriteNanos = System.nanoTime();
+				mSettled = false;
+			}
 			mIsOpened = true;
 			mUtil.consolePrintLn("BLE connected to " + mDeviceName + " as " + profile.label + ", MTU " + getMtu());
 			stopStreamLeftRunning();
@@ -120,14 +155,14 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 			return;
 		}
 		mUtil.consolePrintLn("BLE: " + mDeviceName + " is already streaming (link left open by an earlier session); stopping it");
-		mCentral.write(mHandle, new byte[] { ShimmerObject.STOP_STREAMING_COMMAND });
+		send(mHandle, new byte[] { ShimmerObject.STOP_STREAMING_COMMAND });
 		long deadline = System.currentTimeMillis() + STREAM_STOP_TIMEOUT_MS;
 		int before;
 		do {
 			before = bufferedCount();
 			sleep(STREAM_CHECK_MS);
 		} while (bufferedCount() != before && System.currentTimeMillis() < deadline);
-		mCentral.write(mHandle, new byte[] { ShimmerObject.SET_CRC_COMMAND, (byte) BT_CRC_MODE.OFF.ordinal() });
+		send(mHandle, new byte[] { ShimmerObject.SET_CRC_COMMAND, (byte) BT_CRC_MODE.OFF.ordinal() });
 		sleep(STREAM_CHECK_MS);
 		// Discard the stream's tail and both commands' ACKs; the handshake starts clean.
 		clearBuffer();
@@ -195,11 +230,58 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		if (handle == 0 || mCentral == null) {
 			throw new SerialPortException(mDeviceName, "writeBytes()", "port not opened");
 		}
+		if (isStreamStart(buffer)) {
+			waitForMacOsNameRead();
+		}
 		try {
-			mCentral.write(handle, buffer);
+			send(handle, buffer);
 			return true;
 		} catch (NativeBleException e) {
 			throw new SerialPortException(mDeviceName, "writeBytes()", e.getMessage());
+		}
+	}
+
+	/** Every write goes through here, so the quiet time that {@link #waitForMacOsNameRead()} counts is right. */
+	private void send(long handle, byte[] data) throws NativeBleException {
+		synchronized (mWriteLock) {
+			noteQuietPeriod();
+			mLastWriteNanos = System.nanoTime();
+		}
+		mCentral.write(handle, data);
+	}
+
+	/** Marks the link settled if it has gone the settle time without a write. Holds mWriteLock. */
+	private void noteQuietPeriod() {
+		if (!mSettled && System.nanoTime() - mLastWriteNanos >= mStreamStartSettleMs * 1000000L) {
+			mSettled = true;
+		}
+	}
+
+	private static boolean isStreamStart(byte[] buffer) {
+		return buffer.length > 0
+				&& (buffer[0] == ShimmerObject.START_STREAMING_COMMAND || buffer[0] == ShimmerObject.START_SDBT_COMMAND);
+	}
+
+	/**
+	 * TEMPORARY (DEV-1622): on macOS, holds a stream start until the link has gone
+	 * {@link #MACOS_STREAM_START_SETTLE_MS} without a write since it came up, so that macOS's own
+	 * Device Name read is answered before the stream begins. Returns at once once that has happened,
+	 * which it usually has: the user rarely presses Stream within seconds of the handshake ending.
+	 */
+	private void waitForMacOsNameRead() {
+		long waitMs;
+		synchronized (mWriteLock) {
+			noteQuietPeriod();
+			if (mSettled) {
+				return;
+			}
+			waitMs = mStreamStartSettleMs - (System.nanoTime() - mLastWriteNanos) / 1000000L;
+		}
+		mUtil.consolePrintLn("BLE: holding the stream start to " + mDeviceName + " " + waitMs
+				+ " ms, until macOS has read the device name (DEV-1622)");
+		sleep((int) Math.max(0, waitMs));
+		synchronized (mWriteLock) {
+			noteQuietPeriod();
 		}
 	}
 
