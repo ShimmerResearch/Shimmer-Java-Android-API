@@ -57,9 +57,9 @@ public class JavaHilScenariosTest {
 	 * timeout", or "[0x..]UNKNOWN" for an opcode the driver doesn't know.
 	 */
 	private static final java.util.regex.Pattern COMMAND_TIMEOUT = java.util.regex.Pattern.compile("Command:\t\\[0x[0-9A-F]{2}\\] ?\\S+ timeout");
-	/** The slowest start idleStart accepts after the wait, as the C# and shimmer-logandstream HILs do. */
+	/** The slowest start idleStart accepts after the wait, as the C# and shimmer-host-core HILs do. */
 	private static final double MAX_START_AFTER_IDLE_MS = 500;
-	/** The rates samplingRates writes in turn, as the shimmer-logandstream HIL's config.sampling_rate does. */
+	/** The rates samplingRates writes in turn, as the shimmer-host-core HIL's config.sampling_rate does. */
 	private static final double[] SAMPLING_RATES_HZ = {51.2, 256, 512};
 
 	private HilSession session;
@@ -692,7 +692,7 @@ public class JavaHilScenariosTest {
 	 * (hil.idleSeconds) in which the test sends nothing, with the driver's timers running as they do
 	 * in an app, then a 10 s stream. The link must survive the wait, the status timer's requests
 	 * must be answered, and streaming must start within 500 ms of the call, as the C# and
-	 * shimmer-logandstream HILs require: a Classic link left quiet otherwise answers its next command
+	 * shimmer-host-core HILs require: a Classic link left quiet otherwise answers its next command
 	 * late.
 	 */
 	@Test
@@ -750,7 +750,7 @@ public class JavaHilScenariosTest {
 	/**
 	 * Writes 51.2, 256 and 512 Hz in turn, each the way Consensys's Bluetooth manager writes a
 	 * configuration (configureAccelOnly), and streams 5 s at each: the unit must stream at the rate
-	 * it was given, as the shimmer-logandstream HIL's config.sampling_rate checks. Then the unit's own
+	 * it was given, as the shimmer-host-core HIL's config.sampling_rate checks. Then the unit's own
 	 * rate is written back. The unit is left accel only, as every scenario leaves it.
 	 */
 	@Test
