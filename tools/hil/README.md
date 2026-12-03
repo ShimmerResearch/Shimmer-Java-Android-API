@@ -39,7 +39,7 @@ If anything merges after step 1, the commit changes, so test again. In an emerge
 
 | Scenario | What it does | Fails when |
 |---|---|---|
-| `streamRest` | Connects, writes an accel-only config at `-Rate` (default 256 Hz) the way Consensys's Bluetooth manager does, streams for `-Seconds` (default 30) with the unit lying still, then stops and disconnects. | It can't connect or configure; more than `-MaxLossPercent` (1 %) of packets are lost; a timestamp doesn't increase, or leaps more than a second ahead of when it arrived (a bad unwrap, not loss); the timestamps give no rate, or one more than 1 % off the configured rate; the stream goes silent for over a second before the test stops it; accel is more than 1 m/s² from 9.81; or the driver logs a parser error or a command timeout. |
+| `streamRest` | Connects, writes an accel-only config at `-Rate` (default 256 Hz) the way Consensys's Bluetooth manager does, streams for `-Seconds` (default 30) with the unit lying still, then stops and disconnects. | It can't connect or configure; more than `-MaxLossPercent` (1 %) of packets are lost; a timestamp doesn't increase, or leaps more than a second ahead of when it arrived (a bad unwrap, not loss); the timestamps give no rate, or one more than 1 % off the configured rate; the stream goes silent for over a second before the test stops it; accel is more than 1 m/s² from 9.81, or more than the unit's `accelToleranceMs2` where its rig entry gives one (One-time setup, step 3); or the driver logs a parser error or a command timeout. |
 | `midStreamSet` | On a streaming unit, three times: starts SD logging **the way Consensys does** (stop streaming, start logging on the quiet link, stream again; DEV-436), stops it mid-stream, and reads the battery mid-stream. | One of those calls fails, or a battery reply isn't decoded within 5 s; logging doesn't start or stop, or streaming doesn't come back; a packet is lost around a battery read, or more than `-MaxLossPercent` elsewhere (a single sample skipped right where the battery reply arrives is reported, not failed: a Shimmer3 gives up a sample slot to answer a battery read, DEV-1297); a timestamp fault in any stretch between restarts; or the driver logs a parser error or a command timeout. Packets missing around an SD logging stop are reported, not failed: the unit pauses while it closes its file. Needs an SD card in the unit. |
 | `reconnectLoop` | Connects, streams for 5 s and disconnects, five times on the same `ShimmerPC`. Every connect starts the driver's status timer, which is when the DEV-1266 lock inversion is most likely. | Any cycle fails to connect within 30 s, loses packets, fails the timestamp checks, or the driver logs a parser error or command timeout. |
 | `inStream` | While streaming: first each in-stream reply on its own, three rounds: status (`0x8A 0x71`), directory (`0x8A 0x88`) and battery (`0x8A 0x94`). Then five overlaps as Consensys meets them: with the unit streaming and logging (logging started the Consensys way), stop SD logging mid-stream and request status and battery at once, so in-stream replies, including any status the unit pushes as logging stops, arrive while that command waits for its ACK (DEV-1262). | A reply doesn't arrive within 3 s or isn't decoded; an overlap doesn't complete within 5 s (both replies decoded, logging stopped, the queue empty); the driver logs a command timeout; or the stream fails the checks above. |
@@ -193,6 +193,22 @@ that is easy to reach.
 3. **List the units:** copy `rig-java.example.json` to `rig-java.json` and fill in each name, MAC
    and `type` (`Shimmer3` or `Shimmer3R`). Add `comPort` only to override the port the script finds.
    That file is gitignored.
+   - **`accelToleranceMs2`** (optional) is how far from 9.81 m/s² that unit's accel may read at
+     rest. The default is 1.0, and the script accepts up to 3. It is for a Shimmer3 with no
+     calibration of its own, or one still holding the pre-2025 default record (2253/92, DEV-1521):
+     ```json
+     { "name": "s3-3e36", "mac": "E8:EB:1B:71:3E:36", "type": "Shimmer3", "accelToleranceMs2": 2.0 }
+     ```
+     - **Why 1.0 is too tight for such a unit:** the KXTC9-2050's zero-g offset may be ±0.0825 V and
+       its sensitivity 640 to 680 mV/g at 3.3 V (KXTC9-2050 Specifications, Rev. 1). On a Shimmer3
+       that is ±102 counts per axis, or ±1.2 m/s², and ±3 %: up to about 1.7 m/s² at rest on the
+       driver's defaults.
+     - **A unit holding the 2253/92 record** reads further out, and how far depends on which way up
+       it lies: Shimmer3-3E36 read 10.95 m/s² one way and 7.52 the other (3 Dec 2026). Lay it the
+       way that passes, or recalibrate it.
+     - A Shimmer3R needs none: the bench's read 9.64 to 9.67 m/s².
+     - The C# and shimmer-host-core HILs have the same setting, `accel_tolerance_ms2`.
+     - A `-Report` run names each unit with a tolerance above 1.0 in the `java-hil` status.
 4. **The checkout's folder must be named `Shimmer-Java-Android-API`**, because
    `ShimmerDriverPC/settings.gradle` finds its sibling projects by that name. In a worktree, make a
    junction with that name and run the script through it:

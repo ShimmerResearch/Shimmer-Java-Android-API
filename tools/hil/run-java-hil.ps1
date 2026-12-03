@@ -73,6 +73,10 @@ Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Ports'" -ErrorAction Silently
     }
 foreach ($u in $units) {
     if (-not $u.type) { Fail "Unit $($u.name): give its type (Shimmer3 or Shimmer3R)." }
+    # A unit's own allowance around 9.81 m/s^2 at rest (README). Past 3 it would no longer check anything.
+    if ($null -ne $u.accelToleranceMs2 -and (($u.accelToleranceMs2 -isnot [ValueType]) -or $u.accelToleranceMs2 -le 0 -or $u.accelToleranceMs2 -gt 3)) {
+        Fail "Unit $($u.name): accelToleranceMs2 must be a number above 0 and at most 3 (found '$($u.accelToleranceMs2)')."
+    }
     if (-not $u.comPort) {
         $key = ($u.mac -replace '[:-]', '').ToUpper()
         if ($ports.ContainsKey($key)) {
@@ -176,6 +180,7 @@ foreach ($u in $units) {
             "-Phil.port=$($u.comPort)", "-Phil.mac=$($u.mac)", "-Phil.unit=$($u.name)", "-Phil.type=$($u.type)",
             "-Phil.rate=$Rate", "-Phil.seconds=$Seconds", "-Phil.maxLossPercent=$MaxLossPercent", "-Phil.outDir=$reportDir")
         if ($Crc) { $gradleArgs += "-Phil.crc=$Crc" }
+        if ($null -ne $u.accelToleranceMs2) { $gradleArgs += "-Phil.accelToleranceMs2=$(([double]$u.accelToleranceMs2).ToString([cultureinfo]::InvariantCulture))" }
         if ($Transport -ne 'classic') { $gradleArgs += "-Phil.transport=$Transport" }
         if ($Transport -eq 'ble' -and $u.bleName) { $gradleArgs += "-Phil.bleName=$($u.bleName)" }
         $safe = "$($u.name)_$s" -replace '[^\w.-]', '_'
@@ -237,6 +242,10 @@ if ($Report) {
     $tested = @($units | ForEach-Object { if ($firmware[$_.name]) { $firmware[$_.name] } else { $_.type } }) | Sort-Object -Unique
     $state = if ($passed.Count -eq $results.Count) { 'success' } else { 'failure' }
     $description = "$($passed.Count)/$($results.Count) passed over Classic: $($tested -join ', ')"
+    # A widened accel tolerance is part of what was tested, so the status says so.
+    $widened = @($units | Where-Object { $null -ne $_.accelToleranceMs2 -and $_.accelToleranceMs2 -gt 1 } |
+        ForEach-Object { "$($_.name) +/-$(([double]$_.accelToleranceMs2).ToString([cultureinfo]::InvariantCulture))" })
+    if ($widened) { $description += "; accel tolerance $($widened -join ', ')" }
     if ($description.Length -gt 140) { $description = $description.Substring(0, 137) + '...' }
     gh api -X POST "repos/$githubRepo/statuses/$commit" -f state=$state -f context=java-hil -f description=$description --silent
     if ($LASTEXITCODE -ne 0) {
