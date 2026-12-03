@@ -73,7 +73,8 @@ does `TimestampWrapsTest`, for the wrap count `rollover` relies on.
 
 ### What it does not test
 
-- BLE: on the PC it goes through the gRPC BLE server (`ShimmerGRPC`); not in v1.
+- BLE through the gRPC BLE server (`ShimmerGRPC`). BLE through the native library is covered by
+  `-Transport ble`, below.
 - Status the firmware pushes on its own (dock, undock, button press), which needs someone at the
   bench; the managed USB hub in `bench-tools/hub` could do that later.
 - The SD and file parsers, and the Android API's own Classic parser (the Android HIL covers that).
@@ -83,11 +84,105 @@ does `TimestampWrapsTest`, for the wrap count `rollover` relies on.
 | | Default | Option |
 |---|---|---|
 | Units | every unit in the rig file | `-Unit s3r-86f8` |
+| Transport | Bluetooth Classic, on the paired serial port | `-Transport ble`: BLE through the native library (see below) |
 | Scenarios | all eight (`rollover` alone streams 10 minutes a unit) | `-Scenario inStream` |
 | Sampling rate, stream duration | 256 Hz, 30 s | `-Rate 512`, `-Seconds 60` |
 | Link CRC | the driver's default (1 byte) | `-Crc off`, `-Crc 2` |
 | Pause between runs | 10 s | `-SettleSeconds 30` |
 | Record the result for the release gate | no | `-Report` (full run on a clean, pushed commit only) |
+
+## Over BLE, through the native library
+
+`-Transport ble` runs the same scenarios with one thing changed: `ShimmerPC` reaches the unit over
+BLE through the in-process native library (`shimmerble/`, DEV-1504) instead of its COM port. The
+device object, the protocol and every check are the same, so a difference between the two runs is a
+difference in the transport.
+
+```powershell
+.\tools\hil\run-java-hil.ps1 -Transport ble -Unit s3r-86f8 -Scenario streamRest
+```
+
+- **Every connect scans first**, for up to 10 s, as Consensys does: the library connects only to
+  a unit a scan has seen, and a scan result is good for one connection. A unit that isn't seen
+  fails the scenario with the reason. A unit some other host holds, over BLE or Classic, does
+  not advertise.
+- **The unit is found by its MAC** on Windows, so the rig entry needs the full `mac`. It needs no
+  pairing and no COM port for this. On macOS a scan gives no MAC, so the unit is found by the name
+  it advertises: a Shimmer3R's follows from its MAC (`Shimmer3R-2F31-BLE`), and any other unit's
+  goes in its rig entry as `bleName`.
+- **Reports** carry `"transport": "ble"` and `bleDevice`, the scan result connected to.
+- **`-Report` refuses it.** The release gate is the run over Bluetooth Classic.
+- **What it leaves out:** Consensys's own connect code (matching rows to scan results, a thread
+  per row, the BT | BLE switch), which sits above the driver in Shimmer-Advance-API and
+  ConsensysApps, and the obfuscated installer.
+
+The runner script is PowerShell. On a Mac, run a scenario by hand (see the end of this file) with
+`-Phil.transport=ble -Phil.port=BLE`, from Terminal and with `--no-daemon`: macOS stops a process
+that uses Bluetooth when the app that started it has no Bluetooth permission, and a Gradle daemon
+started from an IDE counts as that IDE.
+
+**Status, 2026-11-30.** Run by hand from a Mac on Shimmer3R units on LogAndStream v1.1.29, driver
+at `3b7c3afd`. The PowerShell runner's `-Transport ble` has not been run, and nothing has been run
+over BLE on Windows.
+
+| Scenario | Over BLE, on unit B26C |
+|---|---|
+| `streamRest` (30 s at 256 Hz) | passed, no packet lost |
+| `reconnectLoop` (5 connects) | passed |
+| `samplingRates` (51.2, 256, 512 Hz) | passed |
+| `idleStart` | passed |
+| `queueStress` (306 status and 306 battery replies while streaming) | passed |
+| `inStream` | **fails about half the time**: 4 of 8 runs at 256 Hz, always the same way |
+| `rollover`, `midStreamSet` | not run |
+
+Two things are open, and neither has a known cause:
+
+- **`inStream` fails over BLE, intermittently:** in 4 of 8 runs at 256 Hz. The one run at
+  51.2 Hz passed, which is too few to say the rate matters.
+  - A run fails at its first in-stream request or not at all. The stream runs cleanly; the status
+    request, 2 s into the stream, gets no reply; and the driver's next write then never returns.
+    Because the driver's IO thread is held in that write, it stops reading, so the stream looks
+    as if it stopped. The unit answers again on the next connection.
+  - **The unit sends no reply at all, and no byte is lost.** With every received byte recorded
+    in one failing run: after the request was written, the unit sent 6,772 data packets and
+    nothing else, with every timestamp exactly one sample after the last, for 24.5 s, until the
+    test closed the link. In a passing run the ACK and the status (`FF 8A 71 ...`) arrive
+    between two packets 65 ms after the request. So the request either never reached the unit
+    or was ignored by it; the host cannot tell which.
+  - When the first request is answered, every later one in that run is too.
+  - Nothing in the host's logs tells a failing run from a passing one before the request: the
+    same MTU (515), the same timings to within tens of milliseconds.
+  - **It depends on the command, not on the write.** With the first command sent 2 s into the
+    stream, eight sessions per command, same timing, on two Shimmer3R units (both LogAndStream
+    v1.1.29):
+
+    | First command | Answered on B26C | Answered on EB67 |
+    |---|---|---|
+    | `STOP_STREAMING_COMMAND` | 16 of 16 (two rounds) | 8 of 8 |
+    | `GET_STATUS_COMMAND` | 5 of 8 | 2 of 8 |
+    | `GET_VBATT_COMMAND` | 4 of 8 | 3 of 8 |
+
+    All three are one-byte writes down the same path, so a write that is simply not delivered
+    would fail the stop as often. That points at how the unit handles a request for a reply
+    while it streams. After a request that goes unanswered, a stop is not answered either.
+  - `queueStress` got its replies in its one run, sending from the moment the stream started.
+  - **It is not this library alone.** The shimmer-logandstream HIL met the same on another
+    Shimmer3R over BLE from a Mac on 2026-11-05, through Python and Swift BLE links that share
+    none of this code: in-stream reads that time out, then no ACK for `STOP_STREAMING_COMMAND`,
+    cause open. So the firmware, or macOS with it, is the likelier place.
+  - Over Classic this scenario is part of the release gate. It has not been run over BLE on
+    Windows.
+  - One thing here is the library's own: a native write has no time limit, so a link that stops
+    taking writes holds the driver's IO thread until the link drops.
+- **A configuration write left one unit unresponsive.** In the very first run, on unit 2F31, the
+  second `SET_INFOMEM_COMMAND` got no ACK, the driver dropped the link, and the unit answered
+  nothing on three further BLE connections. In that run the configure began while the connect
+  sequence's last command (`SET_RWC_COMMAND`) was still waiting for its ACK; in the runs that
+  passed, that ACK had arrived first. The same write passed on B26C in every later run, so its 132-byte
+  length is not the cause. The symptom is the one DEV-1246 describes.
+
+Until the second is understood, a run over BLE can leave a unit needing a power cycle, so use one
+that is easy to reach.
 
 ## One-time setup
 

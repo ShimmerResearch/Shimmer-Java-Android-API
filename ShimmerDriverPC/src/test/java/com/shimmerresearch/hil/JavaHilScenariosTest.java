@@ -19,12 +19,16 @@ import com.shimmerresearch.bluetooth.ShimmerBluetooth.BT_STATE;
 
 /**
  * Hardware-in-the-loop scenarios for the Java driver: a real Shimmer3 or Shimmer3R on a paired
- * Bluetooth serial port, driven through ShimmerPC with its timers on, as Consensys and MATLAB run
- * it. Run by tools/hil/run-java-hil.ps1 through the hilTest task, one scenario per JVM. Without
+ * Bluetooth serial port, or over BLE through the native library (hil.transport=ble, DEV-1504),
+ * driven through ShimmerPC with its timers on, as Consensys and MATLAB run it. Run by tools/hil/run-java-hil.ps1 through the hilTest task, one scenario per JVM. Without
  * hil.port every test is skipped, so the class never runs (or fails) without hardware.
  *
  * <pre>
- *   hil.port            COM port of the unit (required)
+ *   hil.port            COM port of the unit (required; over BLE it only labels the run)
+ *   hil.transport       classic (default) or ble: BLE through the native library (shimmerble)
+ *   hil.bleName         ble: the name the unit advertises, e.g. Shimmer3R-2F31-BLE. Needed where a
+ *                       scan gives no MAC (macOS), except for a Shimmer3R, whose name follows from
+ *                       its MAC
  *   hil.mac, hil.unit   for the report
  *   hil.type            Shimmer3 (default) or Shimmer3R
  *   hil.rate            sampling rate in Hz, default 256
@@ -93,8 +97,12 @@ public class JavaHilScenariosTest {
 				.forEach(k -> args.put(k.substring(4), System.getProperty(k)));
 		String mac = arg("mac", "");
 		String type = arg("type", "Shimmer3");
+		String transport = arg("transport", "classic");
+		Assert.assertTrue("hil.transport must be classic or ble, not " + transport,
+				"classic".equals(transport) || "ble".equals(transport));
 		report = new HilReport(scenario, arg("unit", port), port, mac, type, args);
-		session = new HilSession(port, mac, type);
+		report.put("transport", transport);
+		session = new HilSession(port, mac, type, "ble".equals(transport), arg("bleName", ""), null);
 		device = session.device;
 		logStart = device.logSize();
 	}
@@ -156,6 +164,9 @@ public class JavaHilScenariosTest {
 		report.put("hardware", device.getHardwareVersionParsed());
 		report.put("firmware", device.getFirmwareVersionParsed());
 		report.put("crcMode", String.valueOf(device.getCurrentBtCommsCrcMode()));
+		if (session.ble) {
+			report.put("bleDevice", String.valueOf(device.getNativeBleDevice()));
+		}
 		return true;
 	}
 

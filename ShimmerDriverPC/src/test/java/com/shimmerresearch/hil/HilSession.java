@@ -22,12 +22,17 @@ import com.shimmerresearch.driver.FormatCluster;
 import com.shimmerresearch.driver.ObjectCluster;
 import com.shimmerresearch.driver.ShimmerDevice;
 import com.shimmerresearch.driver.ShimmerMsg;
+import com.shimmerresearch.driver.ble.nativeble.BleCentral;
+import com.shimmerresearch.driver.ble.nativeble.BleScanResult;
+import com.shimmerresearch.driver.ble.nativeble.NativeBleException;
 import com.shimmerresearch.driverUtilities.AssembleShimmerConfig;
 import com.shimmerresearch.driverUtilities.ShimmerVerDetails;
 import com.shimmerresearch.shimmer3.communication.ByteCommunicationTestUtils;
 
 /**
- * One unit on one serial port, driven through ShimmerPC as an app drives it. Every API call runs
+ * One unit, driven through ShimmerPC as an app drives it: on its Bluetooth Classic serial port, or
+ * over BLE through the native library when ble is set (hil.transport=ble), which changes only the
+ * transport ShimmerPC opens. Every API call runs
  * under a watchdog: if one does not return, the session records which, dumps every thread (with
  * the locks each holds and waits on) and refuses further calls, so a deadlock ends the scenario
  * with evidence instead of hanging the run.
@@ -45,6 +50,14 @@ class HilSession extends BasicProcessWithCallBack implements AutoCloseable {
 	final String port;
 	final String mac;
 	final String type;
+	/** Connect over BLE through the native library (shimmerble) instead of the serial port. */
+	final boolean ble;
+	/** The name the unit advertises over BLE, which finds it where a scan gives no MAC (macOS). */
+	final String bleName;
+	/** How long a connect scans for the unit, as Consensys does (NATIVE_bleScanTimeoutMs). */
+	long bleScanTimeoutMs = 10000;
+	/** The central to scan and connect through; null for the shared one over the native library. */
+	private final BleCentral bleCentral;
 	final HilShimmerPC device;
 	private final long t0 = System.nanoTime();
 	private final List<String> events = new ArrayList<>();
@@ -82,9 +95,21 @@ class HilSession extends BasicProcessWithCallBack implements AutoCloseable {
 	volatile int connectedBeforeReady;
 
 	HilSession(String port, String mac, String type) {
+		this(port, mac, type, false, "", null);
+	}
+
+	/**
+	 * @param ble        connect over native BLE instead of the serial port
+	 * @param bleName    the unit's advertised name, or empty to go by its MAC alone
+	 * @param bleCentral the central to use, for tests; null for the shared one
+	 */
+	HilSession(String port, String mac, String type, boolean ble, String bleName, BleCentral bleCentral) {
 		this.port = port;
 		this.mac = mac;
 		this.type = type;
+		this.ble = ble;
+		this.bleName = bleName == null ? "" : bleName;
+		this.bleCentral = bleCentral;
 		this.device = new HilShimmerPC(port, t0);
 		setWaitForData(device);
 	}
@@ -212,6 +237,9 @@ class HilSession extends BasicProcessWithCallBack implements AutoCloseable {
 	 * another program on this PC has the port open (another HIL, Consensys, a serial terminal), so
 	 * the unit is in use. Results taken while another host shares the unit mean nothing, and that is
 	 * how DEV-1276 was misread.
+	 * <p>
+	 * Over BLE the unit is scanned for first, before every connect, and connectFailure says so when
+	 * it is not seen: a unit that another host holds does not advertise.
 	 */
 	boolean connect(long timeoutMs) throws InterruptedException {
 		connects++;
@@ -221,6 +249,10 @@ class HilSession extends BasicProcessWithCallBack implements AutoCloseable {
 		int mark = stateChanges;
 		int logMark = device.logSize();
 		Condition failed = () -> stateChanges > mark && device.getBluetoothRadioState() == BT_STATE.CONNECTION_FAILED;
+		if (ble && !findOverBle()) {
+			event(connectFailure);
+			return false;
+		}
 		if (!call("connect on " + port, 10000, () -> device.connect(port, ""))) {
 			connectFailure = "connect on " + port + " did not return (see the events)";
 			return false;
@@ -233,6 +265,9 @@ class HilSession extends BasicProcessWithCallBack implements AutoCloseable {
 			if (device.countSince(logMark, PORT_BUSY) > 0) {
 				connectFailure = port + " is open in another program (another HIL, Consensys, a serial terminal?): "
 						+ "jssc reports \"Port busy\". Nothing else may use the unit during a run.";
+			} else if (failed.holds() && ble) {
+				connectFailure = "the BLE link to " + device.getNativeBleDevice() + " could not be opened (CONNECTION_FAILED): "
+						+ "is the unit still on and in range? (the driver log has the native library's reason)";
 			} else if (failed.holds()) {
 				connectFailure = "the Bluetooth link on " + port + " could not be opened (CONNECTION_FAILED): "
 						+ "is the unit on, in range, and not connected to another host?";
@@ -242,6 +277,50 @@ class HilSession extends BasicProcessWithCallBack implements AutoCloseable {
 			event(connectFailure);
 		}
 		return ready;
+	}
+
+	/**
+	 * Scans for the unit and has the device connect to what the scan found. A scan result is good
+	 * for one connection: once the unit has disconnected, the native library refuses the old one.
+	 *
+	 * @return false, with connectFailure set, when the unit was not seen or BLE is not available
+	 */
+	boolean findOverBle() throws InterruptedException {
+		String macId = HilBleScan.macId(mac);
+		String name = bleName.isEmpty() ? HilBleScan.defaultBleName(type, mac) : bleName;
+		String who = (macId.isEmpty() ? "" : macId) + (macId.isEmpty() || name.isEmpty() ? "" : " / ") + name;
+		if (macId.isEmpty() && name.isEmpty()) {
+			connectFailure = "no MAC or BLE name to find the unit by: give its mac, or bleName, in the rig file";
+			return false;
+		}
+		BleScanResult[] found = new BleScanResult[1];
+		String[] unavailable = new String[1];
+		long start = System.currentTimeMillis();
+		boolean returned = call("scan for " + who + " over BLE", bleScanTimeoutMs + 10000, () -> {
+			try {
+				BleCentral central = bleCentral != null ? bleCentral : BleCentral.getDefault();
+				found[0] = HilBleScan.find(central, macId, name, bleScanTimeoutMs);
+			} catch (NativeBleException e) {
+				unavailable[0] = e.getMessage();
+			}
+		});
+		if (!returned) {
+			connectFailure = "the BLE scan for " + who + " did not return (see the events)";
+			return false;
+		}
+		if (unavailable[0] != null) {
+			connectFailure = "native BLE is not available on this computer: " + unavailable[0];
+			return false;
+		}
+		if (found[0] == null) {
+			connectFailure = who + " was not seen advertising over BLE within " + bleScanTimeoutMs / 1000 + " s: "
+					+ "is the unit on, in range, and not connected to another host? "
+					+ "(a unit that is connected, over BLE or to a phone, does not advertise)";
+			return false;
+		}
+		event("found " + found[0] + " after " + (System.currentTimeMillis() - start) + " ms");
+		device.setNativeBleDevice(found[0]);
+		return true;
 	}
 
 	/**
