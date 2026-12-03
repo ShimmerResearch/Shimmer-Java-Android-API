@@ -152,7 +152,10 @@ public class ExGConfigBytesDetails implements Serializable {
 			}
 			public static final class TEST_SIGNAL_FREQUENCY{
 				public static final ExGConfigOption DC = new ExGConfigOption(EXG_SETTINGS.REG2_TEST_SIGNAL_FREQUENCY, "DC", 0);
-				public static final ExGConfigOption SQUARE_WAVE_1KHZ = new ExGConfigOption(EXG_SETTINGS.REG2_TEST_SIGNAL_FREQUENCY, "1 kHz Square Wave", 1);
+				/** TEST_FREQ = 1 is a square wave at 1 Hz, not 1 kHz: TI ADS1292R datasheet SBAS502C,
+				 * section 8.6.1.3, Table 19 (amplitude +/-(VREFP - VREFN)/2400 from INT_TEST). The
+				 * constant keeps its historical name so existing callers still compile (DEV-1654). */
+				public static final ExGConfigOption SQUARE_WAVE_1KHZ = new ExGConfigOption(EXG_SETTINGS.REG2_TEST_SIGNAL_FREQUENCY, "1 Hz Square Wave", 1);
 			}
 		}
 
