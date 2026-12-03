@@ -43,6 +43,9 @@ import com.shimmerresearch.bluetooth.ShimmerBluetooth.BT_STATE;
  *   hil.idleSeconds     idleStart: how long the link is left idle, default 60
  *   hil.crc             off, 1 or 2; default: the driver's own default
  *   hil.maxLossPercent  default 1.0
+ *   hil.accelToleranceMs2  how far from 9.81 m/s^2 the accel may read at rest, default 1.0. A
+ *                       unit's own, from its rig entry: a Shimmer3 without a calibration of its own
+ *                       can be further out (tools/hil/README.md)
  *   hil.outDir          where reports go, default build/hil
  * </pre>
  */
@@ -176,11 +179,16 @@ public class JavaHilScenariosTest {
 		return s == BT_STATE.CONNECTION_LOST || s == BT_STATE.DISCONNECTED;
 	}
 
-	/** Accel at rest: NaN fails too, since the scenario configured the accel. */
+	/**
+	 * Accel at rest, within the unit's tolerance of 9.81 m/s^2 (hil.accelToleranceMs2, 1.0 unless
+	 * its rig entry widens it, as the C# and shimmer-host-core HILs' accel_tolerance_ms2 does). NaN
+	 * fails too, since the scenario configured the accel.
+	 */
 	private void checkAccelAtRest(StreamAnalysis a) {
-		report.check(Math.abs(a.accelMagnitudeMean - GRAVITY) <= 1.0, String.format(Locale.ROOT,
-				"accel at rest %.3f m/s^2, expected %.2f±1.00 (NaN: no calibrated accel; otherwise is the unit lying still?)",
-				a.accelMagnitudeMean, GRAVITY));
+		double tolerance = arg("accelToleranceMs2", 1.0);
+		report.check(Math.abs(a.accelMagnitudeMean - GRAVITY) <= tolerance, String.format(Locale.ROOT,
+				"accel at rest %.3f m/s^2, expected %.2f±%.2f (NaN: no calibrated accel; otherwise is the unit lying still?)",
+				a.accelMagnitudeMean, GRAVITY, tolerance));
 	}
 
 	private void checkRate(double deviceRateHz, String what) {
