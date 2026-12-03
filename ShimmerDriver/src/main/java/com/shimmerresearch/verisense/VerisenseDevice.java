@@ -274,6 +274,17 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 		 * value here can only mis-word a warning.
 		 */
 		public static final ShimmerVerObject CCF_GEN2_LIGHT_RATE = new ShimmerVerObject(FW_ID.UNKNOWN, 2, 2, 0);
+		/**
+		 * The first firmware on which BLUETOOTH_EN = 0 leaves USB working, V2.01.003
+		 * (DEV-1096, verisense-firmware#691). Before it, ASM_Production serviced USB
+		 * only while its SoftDevice was on, and started the SoftDevice only for
+		 * Bluetooth. A sensor with Bluetooth off was then reachable over neither: USB
+		 * never enumerated, and a write that turned Bluetooth off over USB stopped USB
+		 * at once. The flag lives in EEPROM, so only SWD could recover it.
+		 *
+		 * @see VerisenseDevice#isBluetoothOffSupported(ShimmerVerObject)
+		 */
+		public static final ShimmerVerObject BLUETOOTH_OFF_SUPPORTED = new ShimmerVerObject(FW_ID.UNKNOWN, 2, 1, 3);
 	}
 
 	public static class FW_SPECIAL_VERSIONS {
@@ -2762,7 +2773,7 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	}
 
 	/**
-	 * Is bluetooth enabled (bluetooth will always be enabled when USB powered)
+	 * Is bluetooth enabled
 	 * @return bluetoothEnabled.
 	 */
 	public boolean isBluetoothEnabled() {
@@ -2770,11 +2781,66 @@ public class VerisenseDevice extends ShimmerDevice implements Serializable{
 	}
 
 	/**
-	 * Disable/Enable bluetooth (bluetooth will always be enabled when USB powered)
-	 * @return bluetoothEnabled.
+	 * Disable/Enable bluetooth. Firmware before V2.01.003 cannot run with it
+	 * disabled, so an operational config write keeps it enabled for that firmware:
+	 * see {@link #enforceBluetoothOffFirmwareGuard(byte[], ShimmerVerObject)}
+	 * (DEV-1096).
 	 */
 	public void setBluetoothEnabled(boolean bluetoothEnabled) {
 		this.bluetoothEnabled = bluetoothEnabled;
+	}
+
+	/**
+	 * Whether firmware can run with Bluetooth disabled (DEV-1096): V2.01.003 or
+	 * later. False when the version is unknown: no production config read, or a
+	 * major version of 0xFF, the erased EEPROM value, which no release has. A
+	 * production config parses its version bytes as signed, so an erased major
+	 * arrives here as -1.
+	 *
+	 * @param svo the firmware version read from the sensor's production config, or null
+	 * @see FW_CHANGES#BLUETOOTH_OFF_SUPPORTED
+	 */
+	public static boolean isBluetoothOffSupported(ShimmerVerObject svo) {
+		if (svo == null) {
+			return false;
+		}
+		int major = svo.getFirmwareVersionMajor();
+		if (major < 0 || major == 0xFF) {
+			return false;
+		}
+		ShimmerVerObject minimum = FW_CHANGES.BLUETOOTH_OFF_SUPPORTED;
+		return UtilShimmer.compareVersions(major, svo.getFirmwareVersionMinor(), svo.getFirmwareVersionInternal(),
+				minimum.getFirmwareVersionMajor(), minimum.getFirmwareVersionMinor(), minimum.getFirmwareVersionInternal());
+	}
+
+	/**
+	 * Whether operational config bytes would turn Bluetooth off: a GEN_CFG_0 byte
+	 * with BLUETOOTH_EN clear.
+	 *
+	 * @param opConfig the operational config, from its 0x5A header
+	 */
+	public static boolean isBluetoothDisabledInOpConfig(byte[] opConfig) {
+		return opConfig != null && opConfig.length > OP_CONFIG_BYTE_INDEX.GEN_CFG_0
+				&& (opConfig[OP_CONFIG_BYTE_INDEX.GEN_CFG_0] & OP_CONFIG_BIT_MASK.BLUETOOTH_ENABLED) == 0;
+	}
+
+	/**
+	 * Keep Bluetooth enabled in operational config bytes bound for firmware that
+	 * cannot run without it ({@link #isBluetoothOffSupported(ShimmerVerObject)}),
+	 * DEV-1096. That includes firmware older than V2.00.007, which ignores
+	 * BLUETOOTH_EN: the bit still stays in the sensor's EEPROM, and an update to
+	 * V2.00.007 - V2.01.002 would then strand the sensor.
+	 *
+	 * @param opConfig the operational config, from its 0x5A header; changed in place
+	 * @param svo      the firmware version read from the sensor's production config, or null if unknown
+	 * @return true if a correction was applied
+	 */
+	public static boolean enforceBluetoothOffFirmwareGuard(byte[] opConfig, ShimmerVerObject svo) {
+		if (!isBluetoothDisabledInOpConfig(opConfig) || isBluetoothOffSupported(svo)) {
+			return false;
+		}
+		opConfig[OP_CONFIG_BYTE_INDEX.GEN_CFG_0] |= OP_CONFIG_BIT_MASK.BLUETOOTH_ENABLED;
+		return true;
 	}
 
 	/**
