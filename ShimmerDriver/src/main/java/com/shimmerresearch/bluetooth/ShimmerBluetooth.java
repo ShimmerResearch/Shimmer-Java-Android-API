@@ -978,6 +978,10 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 						if(isKnownSetCommand(mCurrentCommand)){
 							stopTimerCheckForAckOrResp(); //cancel the ack timer
 							
+							//Before the ACK is processed: START_STREAMING's starts the
+							//stream, and the stream parser then takes every byte (DEV-1697)
+							readBareAckCrcFromPort(mCurrentCommand);
+							
 							processAckFromSetCommand(mCurrentCommand);
 							
 							mTransactionCompleted = true;
@@ -1070,9 +1074,14 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			}
 		}
 
-		/** Process LogAndStream INSTREAM_CMD_RESPONSE while not streaming */ 
+		/**
+		 * Process LogAndStream INSTREAM_CMD_RESPONSE while not streaming. Not once an
+		 * ACK processed in the same pass has started the stream: what follows it then
+		 * is stream data, which this would read a byte of and clear (DEV-1697).
+		 */
 		private void processBytesAvailableAndInstreamSupported() {
 			if(isSupportedInStreamCmds()
+					&& !mIsStreaming
 					&& !mWaitForAck 
 					&& !mWaitForResponse 
 					&& bytesAvailableToBeRead()) {
@@ -1110,10 +1119,10 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 
 				/* With the event channel on, records can be queued behind
 				 * anything read here: behind a status push (when a press starts
-				 * logging, say), or behind the link CRC a bare ACK leaves (the
-				 * opt-in's ACK, whose first record follows at once). So only the
-				 * bytes just read are dropped, and the rest are left for the next
-				 * pass; clearing the buffer would wipe the records with them
+				 * logging, say), or behind a bare ACK (the opt-in's ACK, whose
+				 * first record follows its CRC at once). So only the bytes just
+				 * read are dropped, and the rest are left for the next pass;
+				 * clearing the buffer would wipe the records with them
 				 * (DEV-971). */
 				if(!mEventFramesPossible) {
 					clearSerialBuffer();
@@ -1542,6 +1551,46 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	private void clearCrcBytesFromBuffer(byte responseCommand) {
 		byte[] crcBytes = readBytes(mBtCommsCrcModeCurrent.numCrcBytes);
 		consolePrintLn("Clearing CRC bytes:\t\t\t" + btCommandToString(responseCommand) + " " + UtilShimmer.bytesToHexStringWithSpacesFormatted(crcBytes));
+	}
+
+	/**
+	 * Reads the link CRC that follows the bare ACK to a SET command while not
+	 * streaming. The firmware appends the CRC to every reply, a bare ACK included
+	 * (ShimBt_sendRsp, log-and-stream-common Comms/shimmer_bt_uart.c): F4 65, or
+	 * F4 with a 1-byte CRC.
+	 * <p>
+	 * Nothing read it before DEV-1697. It went only because
+	 * processBytesAvailableAndInstreamSupported() read one byte if one was there and
+	 * cleared the port, or the clear before the next command took it. After
+	 * START_STREAMING_COMMAND the stream parser takes the next byte instead, so a CRC
+	 * byte that arrived late (0x65, on a Shimmer3 over Classic from Android) started
+	 * the stream as a parse error.
+	 * <p>
+	 * The firmware applies SET_CRC_COMMAND before it replies, so that command's ACK
+	 * carries the CRC of the mode it sets: none when it turns the CRC off.
+	 *
+	 * @param setCommand the SET command the ACK answers
+	 */
+	private void readBareAckCrcFromPort(byte setCommand) {
+		BT_CRC_MODE crcModeOfAck = mBtCommsCrcModeCurrent;
+		if(setCommand==SET_CRC_COMMAND && getListofInstructions().size()>0 && getListofInstructions().get(0)!=null){
+			crcModeOfAck = BT_CRC_MODE.values()[getListofInstructions().get(0)[1]];
+		}
+		int numCrcBytes = crcModeOfAck.getNumCrcBytes();
+		if(numCrcBytes==0){
+			return;
+		}
+		byte[] crcBytes = readBytes(numCrcBytes, setCommand);
+		if(crcBytes==null){
+			return;
+		}
+		if(Arrays.equals(crcBytes, Arrays.copyOf(BARE_ACK_CRC, numCrcBytes))){
+			consolePrintLn("Clearing CRC bytes:\t\t\tACK to " + btCommandToString(setCommand) + " " + UtilShimmer.bytesToHexStringWithSpacesFormatted(crcBytes));
+		}
+		else {
+			printLogDataForDebugging("Bytes after the ACK to " + btCommandToString(setCommand) + " are not its CRC: "
+					+ UtilShimmer.bytesToHexStringWithSpacesFormatted(crcBytes));
+		}
 	}
 	
 	private static boolean isKnownGetCommand(byte getCmd) {

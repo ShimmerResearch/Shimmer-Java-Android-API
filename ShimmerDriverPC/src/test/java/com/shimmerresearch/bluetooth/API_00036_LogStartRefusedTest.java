@@ -195,8 +195,8 @@ public class API_00036_LogStartRefusedTest {
 	}
 
 	/**
-	 * The NACK's CRC (C5, or C5 56) is left unread, as an ACK's is when not streaming, and the reply
-	 * to the next command is found past it
+	 * The NACK's CRC (C5, or C5 56) is left unread (an ACK's is read with it since DEV-1697), and the
+	 * reply to the next command is found past it
 	 */
 	private void aRefusedLogOnlyStartWithALinkCrc(BT_CRC_MODE crc) throws Exception {
 		AnsweringRadio radio = idleShimmer3r(crc);
