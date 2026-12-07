@@ -138,9 +138,12 @@ public class ExGConfigBytesDetails implements Serializable {
 				public static final ExGConfigOption OFF = new ExGConfigOption(EXG_SETTINGS.REG2_REFERENCE_BUFFER, "OFF", 0);
 				public static final ExGConfigOption ON = new ExGConfigOption(EXG_SETTINGS.REG2_REFERENCE_BUFFER, "ON", 1);
 			}
+			/** 2.42 V only. CONFIG2 bit 4 (VREF_4V) selects 4.033 V, which the ADS1292R allows only
+			 * with a 5 V analog supply (TI SBAS502C, section 8.3.6 "Reference"; the bit is in section
+			 * 8.6.1.3, Table 19), and no Shimmer ExG board has one. So the bit is never written, and
+			 * the firmware clears it too (DEV-1692). */
 			public static final class VOLTAGE_REFERENCE{
 				public static final ExGConfigOption VREF_2_42V = new ExGConfigOption(EXG_SETTINGS.REG2_VOLTAGE_REFERENCE, "2.42 V", 0);
-				public static final ExGConfigOption VREF_4_033V = new ExGConfigOption(EXG_SETTINGS.REG2_VOLTAGE_REFERENCE, "4.033 V", 1);
 			}
 			public static final class OSCILLATOR_CLOCK_CONNECTION{
 				public static final ExGConfigOption OFF = new ExGConfigOption(EXG_SETTINGS.REG2_OSCILLATOR_CLOCK_CONNECTION, "OFF", 0);
@@ -513,6 +516,8 @@ public class ExGConfigBytesDetails implements Serializable {
     	//CONFIG2:								//0x80
     	byteArray[1] |= BIT7;
     	byteArray[1] &= ~(BIT2);
+    	//CONFIG2 bit 4, VREF_4V: the reference stays at 2.42 V (see VOLTAGE_REFERENCE, DEV-1692)
+    	byteArray[1] &= ~(BIT4);
     	//LOFF:									//0x10
     	byteArray[2] |= BIT4;
     	byteArray[2] &= ~(BIT1);
@@ -538,6 +543,11 @@ public class ExGConfigBytesDetails implements Serializable {
 //    		Integer i = (registerArray[mMapOfExGSettingsChip1.get(key).byteIndex] >> mMapOfExGSettingsChip1.get(key).bitShift) & mMapOfExGSettingsChip1.get(key).mask;
 //    		System.err.println(key + " : " +String.valueOf(i));
 			mMapOfExGSettingsToRef.put(key,(registerArray[mMapOfExGSettingsChip1.get(key).byteIndex] >> mMapOfExGSettingsChip1.get(key).bitShift) & mMapOfExGSettingsChip1.get(key).mask); 
+    	}
+    	//A unit or an SD file from firmware before DEV-1692 may hold the 4.033 V reference. Read it
+    	//as 2.42 V, as the samples are calibrated, so the next write clears it.
+    	if(mMapOfExGSettingsToRef.containsKey(EXG_SETTINGS.REG2_VOLTAGE_REFERENCE)){
+    		mMapOfExGSettingsToRef.put(EXG_SETTINGS.REG2_VOLTAGE_REFERENCE, EXG_SETTING_OPTIONS.REG2.VOLTAGE_REFERENCE.VREF_2_42V.configValueInt);
     	}
 	}
 
