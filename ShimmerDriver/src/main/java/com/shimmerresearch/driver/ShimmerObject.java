@@ -8822,6 +8822,8 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 	public void parseCalibParamFromPacketAccelAnalog(byte[] bufferCalibrationParameters, CALIB_READ_SOURCE calibReadSource) {
 		getCurrentCalibDetailsAccelLn().parseCalParamByteArray(bufferCalibrationParameters, calibReadSource);
+		// DEV-1525: the per-sensor GET, the all-calibration reply and the SD header all arrive here
+		warnIfLnAccelCalibrationStaleDefault();
 //		if(USE_KIONIX_SENSOR_CLASS){
 //			if(isShimmerGen2()){
 //				mSensorMMA736x.parseCalParamByteArray(bufferCalibrationParameters, calibReadSource);
@@ -8831,6 +8833,51 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 //		} else {
 //			mCurrentCalibDetailsAccelLn.parseCalParamByteArray(bufferCalibrationParameters, calibReadSource);
 //		}
+	}
+
+	/** DEV-1525: whether this connection, or this SD file, has already warned of the stale LN accel record. */
+	private transient boolean mStaleLnAccelWarned = false;
+
+	/**
+	 * True when this Shimmer3's low-noise accel calibration, read from the unit
+	 * over Bluetooth, from its InfoMem or from an SD header, is the pre-2025
+	 * KXTC9-2050 default record: offset 2253 and sensitivity 92, which reads
+	 * about 17 % high (DEV-1525; the rule was agreed on DEV-1521). The record
+	 * stays in force, so output is unchanged.
+	 *
+	 * @see SensorKionixAccel#isLnAccelCalibrationStaleDefault()
+	 */
+	public boolean isLnAccelCalibrationStaleDefault() {
+		if(getHardwareVersion()!=HW_ID.SHIMMER_3 || mSensorKionixAccel==null) {
+			return false;
+		}
+		return mSensorKionixAccel.isLnAccelCalibrationStaleDefault();
+	}
+
+	/**
+	 * Says so, once per connection or SD file, when the low-noise accel
+	 * calibration is the stale default record (DEV-1525): to the console, and
+	 * through {@link #onLnAccelCalibrationStaleDefault()}.
+	 *
+	 * @return true if it warned now
+	 */
+	public boolean warnIfLnAccelCalibrationStaleDefault() {
+		if(mStaleLnAccelWarned || !isLnAccelCalibrationStaleDefault()) {
+			return false;
+		}
+		mStaleLnAccelWarned = true;
+		consolePrintLn(SensorKionixAccel.STALE_LN_ACCEL_DEFAULT_WARNING);
+		onLnAccelCalibrationStaleDefault();
+		return true;
+	}
+
+	/** Called once per connection or SD file when the stale LN accel record is found. Nothing here; ShimmerBluetooth tells the app. */
+	protected void onLnAccelCalibrationStaleDefault() {
+	}
+
+	/** A new connection starts with nothing read from the unit, and may warn again. */
+	protected void resetLnAccelCalibrationStaleDefaultWarning() {
+		mStaleLnAccelWarned = false;
 	}
 
 	// ----------- KionixKXRB52042 - Analog Accelerometer end -----------------------------------
