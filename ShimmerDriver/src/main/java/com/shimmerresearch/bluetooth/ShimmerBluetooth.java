@@ -306,6 +306,21 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	private volatile int mEventFramesBadCrc = 0;
 	//endregion --------- EVENT CHANNEL ---------
 
+	/**
+	 * Whether this connection opts in to the NACK of a refused log start
+	 * (DEV-1701), {@link SHIMMER_FEATURE#LOG_START_NACK}, as part of the connect
+	 * sequence. On by default: the driver handles the NACK (DEV-1431).
+	 */
+	public static boolean LOG_START_NACK_OPT_IN_ON_CONNECT = true;
+
+	/**
+	 * The firmware's answer to the last {@link SHIMMER_FEATURE#LOG_START_NACK}
+	 * opt-in on this connection: TRUE once it ACKed an opt-in, FALSE once it
+	 * ACKed an opt-out or NACKed either (firmware without the feature), null
+	 * until it has answered.
+	 */
+	private volatile Boolean mLogStartNackEnabled = null;
+
 //	private boolean mVerboseMode = true;
 //	private String mParentClassName = "ShimmerBluetooth";
 	
@@ -351,6 +366,14 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		REBOOT_ON_DISCONNECT,
 		/** The event channel's records, sent to a host that opts in (DEV-971). Firmware without the event channel NACKs it. */
 		EVENT_STREAM,
+		/**
+		 * The NACK of a refused log start (DEV-1431, DEV-1701): with it on, the
+		 * firmware NACKs a START_LOGGING_ONLY or START_SDBT it cannot carry out
+		 * instead of ACKing it and starting nothing. Per connection: the firmware
+		 * clears it on connect and disconnect. Firmware with SET_FEATURE but
+		 * without this feature NACKs it.
+		 */
+		LOG_START_NACK,
 	}
 
     public static final Map<Byte, BtCommandDetails> mBtCommandMapOther;
@@ -2498,7 +2521,8 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	 * <p>A NACK of the event channel's probe ({@link #readEventChannelSupport()})
 	 * is an answer, not a failure: the firmware has no event channel. It is
 	 * unwound the same way, but the application is not told that a command
-	 * was refused.
+	 * was refused. Nor is it for a NACK of the log-start NACK opt-in
+	 * ({@link #writeLogStartNack(boolean)}): the firmware lacks the feature.
 	 *
 	 * <p>Protected because ShimmerAndroidAPI's Shimmer has its own streaming
 	 * parser, which needs to fail the command in flight the same way.
@@ -2516,14 +2540,19 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		
 		//Asked before the instruction is removed, since it looks at it
 		boolean eventChannelProbe = instructionStillQueued && isEventChannelProbeInFlight();
+		boolean logStartNackOptIn = instructionStillQueued && getSetFeatureInFlight(SHIMMER_FEATURE.LOG_START_NACK)!=null;
 		printLogDataForDebugging("NACK Received for Command: \t\t" + btCommandToString(mCurrentCommand)
-				+ (eventChannelProbe ? ", no event channel" : ""));
-		
+				+ (eventChannelProbe ? ", no event channel" : "")
+				+ (logStartNackOptIn ? ", no log-start NACK" : ""));
+
 		mWaitForAck=false;
 		mWaitForResponse=false;
-		
+
 		if(eventChannelProbe){
 			setEventChannelSupported(false);
+		}
+		if(logStartNackOptIn){
+			mLogStartNackEnabled = false;
 		}
 		
 		/* Mirror the ACK path's progress report so that an operation containing a
@@ -2556,7 +2585,7 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		if(refusedCommand==START_LOGGING_ONLY_COMMAND || refusedCommand==START_SDBT_COMMAND){
 			processLogStartRefused(refusedCommand);
 		}
-		if(!eventChannelProbe){
+		if(!eventChannelProbe && !logStartNackOptIn){
 			eventCommandRefused(refusedCommand);
 		}
 	}
@@ -2988,6 +3017,10 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 						// Only firmware with the event channel ACKs FEATURE_EVENT_STREAM
 						setEventChannelSupported(true);
 					}
+					byte[] logStartNack = getSetFeatureInFlight(SHIMMER_FEATURE.LOG_START_NACK);
+					if(logStartNack!=null) {
+						mLogStartNackEnabled = logStartNack.length>2 && logStartNack[2]!=0;
+					}
 				}
 				else {
 					//unhandled set command
@@ -3348,7 +3381,13 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		setEventChannelSupported(null);
 		resetEventChannelConnectionState();
 		readEventChannelSupport();
-		
+
+		// Cleared by the firmware on every connect, so asked for on every connect
+		mLogStartNackEnabled = null;
+		if (LOG_START_NACK_OPT_IN_ON_CONNECT) {
+			writeLogStartNack(true);
+		}
+
 		if (isSetupDeviceWhileConnecting()){
 			if(mFixedShimmerConfigMode!=null && mFixedShimmerConfigMode!=FIXED_SHIMMER_CONFIG_MODE.NONE){
 				boolean triggerConfig = setFixedConfigWhenConnecting();
@@ -5628,17 +5667,62 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 
 	/** Whether the command awaiting its ACK is SET_FEATURE for FEATURE_EVENT_STREAM, which tells whether the event channel is there */
 	private boolean isEventChannelProbeInFlight() {
+		return getSetFeatureInFlight(SHIMMER_FEATURE.EVENT_STREAM)!=null;
+	}
+
+	/** The SET_FEATURE instruction for this feature when it is the command awaiting its ACK, otherwise null */
+	private byte[] getSetFeatureInFlight(SHIMMER_FEATURE feature) {
 		if(mCurrentCommand!=SET_FEATURE) {
-			return false;
+			return null;
 		}
 		List<byte[]> instructions = getListofInstructions();
 		if(instructions.isEmpty()) {
-			return false;
+			return null;
 		}
 		byte[] instruction = instructions.get(0);
-		return instruction!=null && instruction.length>1
+		if(instruction!=null && instruction.length>1
 				&& instruction[0]==SET_FEATURE
-				&& instruction[1]==(byte) SHIMMER_FEATURE.EVENT_STREAM.ordinal();
+				&& instruction[1]==(byte) feature.ordinal()) {
+			return instruction;
+		}
+		return null;
+	}
+
+	/**
+	 * Opts this connection in to, or out of, the NACK of a refused log start
+	 * (DEV-1701): SET_FEATURE with FEATURE_LOG_START_NACK. Opted in, the
+	 * firmware NACKs a START_LOGGING_ONLY or START_SDBT that cannot start a log
+	 * (docked, on USB power, no SD card, an SD file error, logging off in the
+	 * configuration), and {@link #eventLogStartRefused(byte)} says so. Opted
+	 * out, as every connection starts, it ACKs such a start and starts nothing.
+	 * <p>
+	 * The connect sequence opts in (see {@link #LOG_START_NACK_OPT_IN_ON_CONNECT}).
+	 * It lasts for this connection only: the firmware clears it on connect and
+	 * on disconnect. Firmware with SET_FEATURE but not this feature NACKs it;
+	 * that is an answer, not a refusal, so the application is not told and
+	 * {@link #isLogStartNackEnabled()} turns FALSE.
+	 *
+	 * @return false, and nothing is sent, when the firmware is older than
+	 *         SET_FEATURE (LogAndStream_Shimmer3R v1.0.52, LogAndStream_Shimmer3
+	 *         v1.0.17), which would take the bytes after 0xB7 as commands
+	 */
+	public boolean writeLogStartNack(boolean enable) {
+		if(!getShimmerVerObject().isSupportedSetFeature()) {
+			mLogStartNackEnabled = false;
+			return false;
+		}
+		writeSetFeatureCommand(SHIMMER_FEATURE.LOG_START_NACK.ordinal(), enable? 1:0);
+		return true;
+	}
+
+	/**
+	 * Whether the firmware NACKs a refused log start on this connection: TRUE
+	 * once it ACKed {@link #writeLogStartNack(boolean)}'s opt-in, FALSE once it
+	 * ACKed an opt-out, NACKed the feature, or is older than SET_FEATURE, null
+	 * until it has answered.
+	 */
+	public Boolean isLogStartNackEnabled() {
+		return mLogStartNackEnabled;
 	}
 
 	/**
