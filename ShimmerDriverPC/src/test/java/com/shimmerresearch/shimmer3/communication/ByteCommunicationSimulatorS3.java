@@ -143,6 +143,11 @@ public class ByteCommunicationSimulatorS3 implements ByteCommunication{
         return result;
 	}
 	BlockingQueue<Byte> mBuffer = new ArrayBlockingQueue<>(1000); // Fixed size 1000
+
+	/** For a simulator in another package: queues one byte of the reply */
+	protected void addToBuffer(byte b) {
+		mBuffer.add(b);
+	}
 	@Override
 	public boolean writeBytes(byte[] buffer) throws SerialPortException {
 		// TODO Auto-generated method stub
