@@ -68,6 +68,9 @@ public class DockJobDetails extends AbstractErrorCodes {
 		DOCK_MANAGER_RETRY_SETUP_DOCK,
 		DOCK_MANAGER_RETRY_SETUP_DOCKS,
 
+		/** Each docked Shimmer reads the base's GPIO line on its pin 10. Last, because a job's error
+		 * code is its position here. */
+		SHIMMER_READ_GPIO_EXTERNAL,
 	}
 	
 	public static final Map<Integer, String> mMapOfErrorCodes;
@@ -114,6 +117,8 @@ public class DockJobDetails extends AbstractErrorCodes {
         aMap.put(getJobErrorCode(DOCK_JOB_TYPE.DOCK_MANAGER_LOAD), "DOCK_MANAGER_LOAD");
         aMap.put(getJobErrorCode(DOCK_JOB_TYPE.DOCK_MANAGER_RETRY_SETUP_DOCK), "DOCK_MANAGER_RETRY_SETUP_DOCK");
         aMap.put(getJobErrorCode(DOCK_JOB_TYPE.DOCK_MANAGER_RETRY_SETUP_DOCKS), "DOCK_MANAGER_RETRY_SETUP_DOCKS");
+
+        aMap.put(getJobErrorCode(DOCK_JOB_TYPE.SHIMMER_READ_GPIO_EXTERNAL), "SHIMMER_READ_GPIO_EXTERNAL");
         
 
     	mMapOfErrorCodes = Collections.unmodifiableMap(aMap);
