@@ -1346,6 +1346,10 @@ public class Configuration {
 			public static final ShimmerVerObject svoShimmer3RLogAndStream = 		new ShimmerVerObject(HW_ID.SHIMMER_3R,FW_ID.LOGANDSTREAM,ShimmerVerDetails.ANY_VERSION,ShimmerVerDetails.ANY_VERSION,ShimmerVerDetails.ANY_VERSION,ShimmerVerDetails.ANY_VERSION);
 			/** LogAndStream_Shimmer3R v1.01.026 and later: the first release with the sound level channel (DEV-1413) */
 			public static final ShimmerVerObject svoShimmer3RLogAndStreamSoundLevel = 		new ShimmerVerObject(HW_ID.SHIMMER_3R,FW_ID.LOGANDSTREAM,1,1,26,ShimmerVerDetails.ANY_VERSION);
+			/** LogAndStream_Shimmer3 v1.01.016 and later: the first release that reports the level on dock connector pin 10 */
+			public static final ShimmerVerObject svoShimmer3LogAndStreamGpioExternal = 		new ShimmerVerObject(HW_ID.SHIMMER_3,FW_ID.LOGANDSTREAM,1,1,16,ShimmerVerDetails.ANY_VERSION);
+			/** LogAndStream_Shimmer3R v1.01.032 and later: the first release that reports the level on dock connector pin 10 */
+			public static final ShimmerVerObject svoShimmer3RLogAndStreamGpioExternal = 		new ShimmerVerObject(HW_ID.SHIMMER_3R,FW_ID.LOGANDSTREAM,1,1,32,ShimmerVerDetails.ANY_VERSION);
 			public static final ShimmerVerObject svoShimmer3LogAndStreamWithSDLogSyncSupport = 		new ShimmerVerObject(HW_ID.SHIMMER_3,FW_ID.LOGANDSTREAM,0,16,11,ShimmerVerDetails.ANY_VERSION);
 			public static final ShimmerVerObject svoShimmer3RLogAndStreamWithSDLogSyncSupport = 		new ShimmerVerObject(HW_ID.SHIMMER_3R,FW_ID.LOGANDSTREAM,ShimmerVerDetails.ANY_VERSION,ShimmerVerDetails.ANY_VERSION,ShimmerVerDetails.ANY_VERSION,ShimmerVerDetails.ANY_VERSION);
 			
@@ -1563,6 +1567,12 @@ public class Configuration {
 			//with no channel behind it: the tile is not offered on them.
 			public static final List<ShimmerVerObject> listOfCompatibleVersionInfoSoundLevel = Arrays.asList(
 					svoShimmer3RLogAndStreamSoundLevel);
+
+			//The level on dock connector pin 10 over the dock UART (GET of MAIN_PROCESSOR
+			//property 0x0A), from LogAndStream_Shimmer3 v1.01.016 and LogAndStream_Shimmer3R
+			//v1.01.032. Earlier releases answer BAD_CMD.
+			public static final List<ShimmerVerObject> listOfCompatibleVersionInfoGpioExternal = Arrays.asList(
+					svoShimmer3LogAndStreamGpioExternal, svoShimmer3RLogAndStreamGpioExternal);
 
 			//TODO need to update this list and remove "any"
 			public static final List<ShimmerVerObject> listOfCompatibleVersionInfoKionixKXRB52042 = Arrays.asList(

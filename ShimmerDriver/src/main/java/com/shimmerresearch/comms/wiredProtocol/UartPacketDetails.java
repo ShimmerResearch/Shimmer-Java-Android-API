@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.shimmerresearch.comms.wiredProtocol.UartComponentPropertyDetails.PERMISSION;
+import com.shimmerresearch.driver.Configuration;
 import com.shimmerresearch.driver.ShimmerObject;
 import com.shimmerresearch.driverUtilities.ShimmerVerDetails;
 import com.shimmerresearch.driverUtilities.ShimmerVerObject;
@@ -108,6 +109,13 @@ public class UartPacketDetails {
 			public static final UartComponentPropertyDetails LED0_STATE		  = new UartComponentPropertyDetails(UART_COMPONENT.MAIN_PROCESSOR, 0x07, PERMISSION.READ_WRITE, listOfCompatibleVersionInfoGq802154, "LED_TOGGLE");
 			public static final UartComponentPropertyDetails DEVICE_BOOT	  = new UartComponentPropertyDetails(UART_COMPONENT.MAIN_PROCESSOR, 0x08, PERMISSION.READ_ONLY, listOfCompatibleVersionInfoGq802154, "DEVICE_BOOT");
 			public static final UartComponentPropertyDetails ENTER_BOOTLOADER = new UartComponentPropertyDetails(UART_COMPONENT.MAIN_PROCESSOR, 0x09, PERMISSION.WRITE_ONLY, listOfCompatibleVersionInfoUsbDfu, "ENTER_BOOTLOADER");
+			/** The level on the dock connector's pin 10, the base's GPIO line, as the Shimmer reads it:
+			 * 0 low, 1 high, 2 not read. From LogAndStream_Shimmer3 v1.01.016 and LogAndStream_Shimmer3R
+			 * v1.01.032 ({@link com.shimmerresearch.driver.ShimmerDevice#isSupportedGpioExternalRead()});
+			 * earlier firmware answers BAD_CMD. See log-and-stream-common's SHIMMER3_DOCK_PROTOCOL.md
+			 * section 4.4. */
+			public static final UartComponentPropertyDetails GPIO_EXTERNAL    = new UartComponentPropertyDetails(UART_COMPONENT.MAIN_PROCESSOR, 0x0A, PERMISSION.READ_ONLY,
+					Configuration.Shimmer3.CompatibilityInfoForMaps.listOfCompatibleVersionInfoGpioExternal, "GPIO_EXTERNAL");
 		}
 		public static class BAT {
 			public static final UartComponentPropertyDetails ENABLE           = new UartComponentPropertyDetails(UART_COMPONENT.BAT, 0x00, PERMISSION.READ_WRITE, listOfCompatibleVersionInfoGqBle, "ENABLE");

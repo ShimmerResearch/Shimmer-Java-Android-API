@@ -68,6 +68,15 @@ public class DockJobDetails extends AbstractErrorCodes {
 		DOCK_MANAGER_RETRY_SETUP_DOCK,
 		DOCK_MANAGER_RETRY_SETUP_DOCKS,
 
+		/** Each docked Shimmer reads the base's GPIO line on its pin 10. Last, because a job's error
+		 * code is its position here. */
+		SHIMMER_READ_GPIO_EXTERNAL,
+		/** Each docked Shimmer's real-world clock is set from the PC's time, which also sets the time it
+		 * was set. Last, with the next, for the same reason. */
+		SHIMMER_WRITE_RTC,
+		/** Each docked Shimmer gives the time its real-world clock was last set. LogAndStream keeps
+		 * that time in RAM only, so it reads 0 after any restart until the clock is set again. */
+		SHIMMER_READ_RTC_CONFIG_TIME,
 	}
 	
 	public static final Map<Integer, String> mMapOfErrorCodes;
@@ -114,6 +123,10 @@ public class DockJobDetails extends AbstractErrorCodes {
         aMap.put(getJobErrorCode(DOCK_JOB_TYPE.DOCK_MANAGER_LOAD), "DOCK_MANAGER_LOAD");
         aMap.put(getJobErrorCode(DOCK_JOB_TYPE.DOCK_MANAGER_RETRY_SETUP_DOCK), "DOCK_MANAGER_RETRY_SETUP_DOCK");
         aMap.put(getJobErrorCode(DOCK_JOB_TYPE.DOCK_MANAGER_RETRY_SETUP_DOCKS), "DOCK_MANAGER_RETRY_SETUP_DOCKS");
+
+        aMap.put(getJobErrorCode(DOCK_JOB_TYPE.SHIMMER_READ_GPIO_EXTERNAL), "SHIMMER_READ_GPIO_EXTERNAL");
+        aMap.put(getJobErrorCode(DOCK_JOB_TYPE.SHIMMER_WRITE_RTC), "SHIMMER_WRITE_RTC");
+        aMap.put(getJobErrorCode(DOCK_JOB_TYPE.SHIMMER_READ_RTC_CONFIG_TIME), "SHIMMER_READ_RTC_CONFIG_TIME");
         
 
     	mMapOfErrorCodes = Collections.unmodifiableMap(aMap);

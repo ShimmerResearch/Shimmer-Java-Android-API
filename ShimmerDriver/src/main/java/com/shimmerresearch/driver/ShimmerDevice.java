@@ -2088,6 +2088,14 @@ public abstract class ShimmerDevice extends BasicProcessWithCallBack implements 
 	public boolean isSupportedCalibDump() {
 		return mShimmerVerObject.isSupportedCalibDump();
 	}
+
+	/** Whether the firmware reports the level on dock connector pin 10 over the dock UART
+	 * ({@link com.shimmerresearch.comms.wiredProtocol.CommsProtocolWiredShimmerViaDock#readGpioExternal()}):
+	 * LogAndStream_Shimmer3 v1.01.016 and LogAndStream_Shimmer3R v1.01.032 onwards. Earlier firmware
+	 * answers BAD_CMD. */
+	public boolean isSupportedGpioExternalRead() {
+		return isVerCompatibleWithAnyOf(Configuration.Shimmer3.CompatibilityInfoForMaps.listOfCompatibleVersionInfoGpioExternal);
+	}
 	
 	public boolean isShimmerGen2(){
 		return mShimmerVerObject.isShimmerGen2();
