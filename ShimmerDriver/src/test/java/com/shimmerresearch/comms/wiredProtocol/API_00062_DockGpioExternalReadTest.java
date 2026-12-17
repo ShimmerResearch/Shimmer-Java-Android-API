@@ -2,6 +2,8 @@ package com.shimmerresearch.comms.wiredProtocol;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.io.ByteArrayOutputStream;
@@ -14,6 +16,10 @@ import org.junit.Test;
 import com.shimmerresearch.comms.serialPortInterface.ByteLevelDataCommListener;
 import com.shimmerresearch.comms.serialPortInterface.InterfaceSerialPortHal;
 import com.shimmerresearch.comms.serialPortInterface.SerialPortListener;
+import com.shimmerresearch.driver.ShimmerShell;
+import com.shimmerresearch.driverUtilities.ShimmerVerDetails.FW_ID;
+import com.shimmerresearch.driverUtilities.ShimmerVerDetails.HW_ID;
+import com.shimmerresearch.driverUtilities.ShimmerVerObject;
 import com.shimmerresearch.exceptions.ShimmerException;
 
 /** The dock connector's pin-10 read (GET SHIMMER/MAIN_PROCESSOR property 0x0A), against the bytes in
@@ -33,6 +39,38 @@ public class API_00062_DockGpioExternalReadTest {
 		byte[] tx = uart.assembleTxPacket(UartPacketDetails.UART_PACKET_CMD.READ.toCmdByte(),
 				UartPacketDetails.UART_COMPONENT_AND_PROPERTY.MAIN_PROCESSOR.GPIO_EXTERNAL, null);
 		assertArrayEquals(REQUEST, tx);
+	}
+
+	@Test
+	public void shimmer3ReportsPin10FromLogAndStreamV1_01_016() {
+		assertFalse(supportsPin10(HW_ID.SHIMMER_3, FW_ID.LOGANDSTREAM, 1, 1, 15));
+		assertTrue(supportsPin10(HW_ID.SHIMMER_3, FW_ID.LOGANDSTREAM, 1, 1, 16));
+		assertTrue(supportsPin10(HW_ID.SHIMMER_3, FW_ID.LOGANDSTREAM, 1, 2, 0));
+	}
+
+	@Test
+	public void shimmer3RReportsPin10FromLogAndStreamV1_01_032() {
+		assertFalse(supportsPin10(HW_ID.SHIMMER_3R, FW_ID.LOGANDSTREAM, 1, 1, 31));
+		assertTrue(supportsPin10(HW_ID.SHIMMER_3R, FW_ID.LOGANDSTREAM, 1, 1, 32));
+		assertTrue(supportsPin10(HW_ID.SHIMMER_3R, FW_ID.LOGANDSTREAM, 2, 0, 0));
+	}
+
+	@Test
+	public void eachHardwareHasItsOwnFirstVersion() {
+		// The Shimmer3's first version is not the Shimmer3R's
+		assertFalse(supportsPin10(HW_ID.SHIMMER_3R, FW_ID.LOGANDSTREAM, 1, 1, 16));
+	}
+
+	@Test
+	public void otherFirmwareDoesNotReportPin10() {
+		assertFalse(supportsPin10(HW_ID.SHIMMER_3, FW_ID.SDLOG, 1, 1, 16));
+		assertFalse(supportsPin10(HW_ID.SHIMMER_3, FW_ID.BTSTREAM, 1, 1, 16));
+	}
+
+	private static boolean supportsPin10(int hardware, int firmware, int major, int minor, int internal) {
+		ShimmerShell shimmer = new ShimmerShell();
+		shimmer.setShimmerVersionObject(new ShimmerVerObject(hardware, firmware, major, minor, internal));
+		return shimmer.isSupportedGpioExternalRead();
 	}
 
 	@Test
