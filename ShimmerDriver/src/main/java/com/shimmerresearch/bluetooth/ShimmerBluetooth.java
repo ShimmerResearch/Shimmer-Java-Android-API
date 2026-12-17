@@ -76,6 +76,7 @@ package com.shimmerresearch.bluetooth;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -90,6 +91,7 @@ import java.util.Stack;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.commons.lang3.ArrayUtils;
@@ -100,11 +102,16 @@ import com.shimmerresearch.comms.radioProtocol.MemReadDetails;
 import com.shimmerresearch.comms.radioProtocol.ShimmerLiteProtocolInstructionSet.LiteProtocolInstructionSet.InstructionsSet;
 import com.shimmerresearch.comms.wiredProtocol.AbstractCommsProtocolWired;
 import com.shimmerresearch.comms.wiredProtocol.ShimmerCrc;
+import com.shimmerresearch.driver.CallbackObject;
 import com.shimmerresearch.driver.Configuration;
 import com.shimmerresearch.driver.Configuration.CHANNEL_UNITS;
 import com.shimmerresearch.driver.Configuration.COMMUNICATION_TYPE;
 import com.shimmerresearch.driver.Configuration.Shimmer3;
 import com.shimmerresearch.driver.calibration.CalibDetails.CALIB_READ_SOURCE;
+import com.shimmerresearch.driver.shimmer2r3.ConfigByteLayoutShimmer3;
+import com.shimmerresearch.driver.shimmer2r3.EventChannelStatus;
+import com.shimmerresearch.driver.shimmer2r3.EventFrame;
+import com.shimmerresearch.driver.shimmer2r3.EventRecord;
 import com.shimmerresearch.driver.ShimmerObject;
 import com.shimmerresearch.driverUtilities.AssembleShimmerConfig;
 import com.shimmerresearch.driverUtilities.ExpansionBoardDetails;
@@ -140,6 +147,8 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	protected long mSetEnabledSensors = SENSOR_ACCEL;								// Only used during the initialization process, see initialize();
 	
 	private int mNumberofTXRetriesCount=1;
+	private static final int AUDIO_STATUS_LENGTH = 32;
+	private static final byte AUDIO_STATE_RECORDING = 2;
 	private final static int NUMBER_OF_TX_RETRIES_LIMIT = 0;
 	private class DUMMY_READ_WAIT_TIME_MS {
 		private final static int START = 50;
@@ -186,7 +195,7 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	protected byte mCurrentCommand;	
 	protected boolean mWaitForAck=false;                                          // This indicates whether the device is waiting for an acknowledge packet from the Shimmer Device  
 	protected boolean mWaitForResponse=false; 									// This indicates whether the device is waiting for a response packet from the Shimmer Device 
-	protected boolean mTransactionCompleted=true;									// Variable is used to ensure a command has finished execution prior to executing the next command (see initialize())
+	protected volatile boolean mTransactionCompleted=true;							// Variable is used to ensure a command has finished execution prior to executing the next command (see initialize()). Volatile: operationPrepare() waits on it from an app thread
 	transient protected IOThread mIOThread;
 	transient protected ProcessingThread mPThread;
 	@Deprecated // mContinousSync doesn't do anything
@@ -200,8 +209,12 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	
 	private boolean mUseLegacyDelayToDelayForResponse = false;
 
-	ArrayBlockingQueue<RawBytePacketWithPCTimeStamp> mABQPacketByeArray = new ArrayBlockingQueue<RawBytePacketWithPCTimeStamp>(10000);
-	public List<Long> mListofPCTimeStamps = new ArrayList<Long>();
+	// The connection's queues are transient: the IO thread and the timers change them while a
+	// connected device is serialised by deepClone(), which threw ConcurrentModificationException
+	// (DEV-1310). readObject() gives a copy empty ones.
+	private static final int PACKET_QUEUE_CAPACITY = 10000;
+	transient ArrayBlockingQueue<RawBytePacketWithPCTimeStamp> mABQPacketByeArray = new ArrayBlockingQueue<RawBytePacketWithPCTimeStamp>(PACKET_QUEUE_CAPACITY);
+	public transient List<Long> mListofPCTimeStamps = new ArrayList<Long>();
 	
 	protected boolean mIamAlive = false;
 	protected abstract void connect(String address,String bluetoothLibrary);
@@ -233,7 +246,7 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	
 	private SystemTimestampPlot systemTimestampPlot = new SystemTimestampPlot();
 
-	private List<byte []> mListofInstructions = new  ArrayList<byte[]>();
+	private transient List<byte []> mListofInstructions = new  ArrayList<byte[]>();
 	private final int ACK_TIMER_DURATION = 2; 									// Duration to wait for an ack packet (seconds)
 	protected boolean mDummyRead = false, mDummyReadStarted = false;
 	@Deprecated
@@ -264,7 +277,50 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	//endregion --------- TIMERS ---------
 
 	protected transient ByteArrayOutputStream mByteArrayOutputStream = new ByteArrayOutputStream();
-	
+
+	//region --------- EVENT CHANNEL (DEV-971) ---------
+	/**
+	 * Told of the event channel's records as they arrive, and of its status
+	 * (DEV-971). Called on the driver's IO thread: hand the work to your own
+	 * thread rather than block it.
+	 */
+	public interface EventChannelListener {
+		/** A record from a connection that opted in with {@link ShimmerBluetooth#writeEventStream(boolean)} */
+		void onEventRecord(ShimmerBluetooth shimmer, EventRecord record);
+		/** The answer to {@link ShimmerBluetooth#readEventChannelStatus()} */
+		void onEventChannelStatus(ShimmerBluetooth shimmer, EventChannelStatus status);
+	}
+
+	private transient List<EventChannelListener> mEventChannelListeners = new CopyOnWriteArrayList<EventChannelListener>();
+	/**
+	 * Whether record frames may arrive on this connection: set when the opt-in
+	 * is sent, since the firmware sends the first record straight after its
+	 * ACK, and kept until the next connection, since frames sent before an
+	 * opt-out took effect can still be on their way. The protocol says never to
+	 * parse them without opting in.
+	 */
+	private volatile boolean mEventFramesPossible = false;
+	private volatile boolean mEventStreamRequested = false;
+	private volatile EventChannelStatus mEventChannelStatus = null;
+	private volatile int mEventFramesReceived = 0;
+	private volatile int mEventFramesBadCrc = 0;
+	//endregion --------- EVENT CHANNEL ---------
+
+	/**
+	 * Whether this connection opts in to the NACK of a refused log start
+	 * (DEV-1701), {@link SHIMMER_FEATURE#LOG_START_NACK}, as part of the connect
+	 * sequence. On by default: the driver handles the NACK (DEV-1431).
+	 */
+	public static boolean LOG_START_NACK_OPT_IN_ON_CONNECT = true;
+
+	/**
+	 * The firmware's answer to the last {@link SHIMMER_FEATURE#LOG_START_NACK}
+	 * opt-in on this connection: TRUE once it ACKed an opt-in, FALSE once it
+	 * ACKed an opt-out or NACKed either (firmware without the feature), null
+	 * until it has answered.
+	 */
+	private volatile Boolean mLogStartNackEnabled = null;
+
 //	private boolean mVerboseMode = true;
 //	private String mParentClassName = "ShimmerBluetooth";
 	
@@ -299,10 +355,25 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	 * first.
 	 */
 	private static final byte[] BARE_ACK_CRC = ShimmerCrc.shimmerUartCrcCalc(new byte[] {ACK_COMMAND_PROCESSED}, 1);
+
+	/** The same for a NACK, the refusal of a command: the CRC of 0xFE is C5 56. */
+	private static final byte[] BARE_NACK_CRC = ShimmerCrc.shimmerUartCrcCalc(new byte[] {NACK_COMMAND_PROCESSED}, 1);
 	
+	/** SET_FEATURE's feature ids, by ordinal */
 	public enum SHIMMER_FEATURE {
 		NONE,
 		RN4678_ERROR_DETECTION,
+		REBOOT_ON_DISCONNECT,
+		/** The event channel's records, sent to a host that opts in (DEV-971). Firmware without the event channel NACKs it. */
+		EVENT_STREAM,
+		/**
+		 * The NACK of a refused log start (DEV-1431, DEV-1701): with it on, the
+		 * firmware NACKs a START_LOGGING_ONLY or START_SDBT it cannot carry out
+		 * instead of ACKing it and starting nothing. Per connection: the firmware
+		 * clears it on connect and disconnect. Firmware with SET_FEATURE but
+		 * without this feature NACKs it.
+		 */
+		LOG_START_NACK,
 	}
 
     public static final Map<Byte, BtCommandDetails> mBtCommandMapOther;
@@ -312,6 +383,7 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
         aMap.put(DATA_PACKET, 					new BtCommandDetails(DATA_PACKET, "DATA_PACKET"));
         aMap.put(ROUTINE_COMMUNICATION, 		new BtCommandDetails(ROUTINE_COMMUNICATION, "ROUTINE_COMMUNICATION"));
         aMap.put(ACK_COMMAND_PROCESSED, 		new BtCommandDetails(ACK_COMMAND_PROCESSED, "ACK_COMMAND_PROCESSED"));
+        aMap.put(NACK_COMMAND_PROCESSED, 		new BtCommandDetails(NACK_COMMAND_PROCESSED, "NACK_COMMAND_PROCESSED"));
 
         mBtCommandMapOther = Collections.unmodifiableMap(aMap);
     }
@@ -370,7 +442,10 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
         aMap.put(GET_RWC_COMMAND, 				new BtCommandDetails(GET_RWC_COMMAND, "GET_RWC_COMMAND", RWC_RESPONSE));
         aMap.put(GET_VBATT_COMMAND, 			new BtCommandDetails(GET_VBATT_COMMAND, "GET_VBATT_COMMAND", VBATT_RESPONSE));
         aMap.put(GET_BT_FW_VERSION_STR_COMMAND,	new BtCommandDetails(GET_BT_FW_VERSION_STR_COMMAND, "GET_BT_FW_VERSION_STR_COMMAND", BT_FW_VERSION_STR_RESPONSE));
+        aMap.put(GET_AUDIO_STATUS_COMMAND,		new BtCommandDetails(GET_AUDIO_STATUS_COMMAND, "GET_AUDIO_STATUS_COMMAND", AUDIO_STATUS_RESPONSE));
         
+        aMap.put(GET_EVENT_CHANNEL_STATUS_COMMAND, new BtCommandDetails(GET_EVENT_CHANNEL_STATUS_COMMAND, "GET_EVENT_CHANNEL_STATUS_COMMAND", EVENT_CHANNEL_STATUS_RESPONSE));
+
         mBtGetCommandMap = Collections.unmodifiableMap(aMap);
     }
     
@@ -491,7 +566,10 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
         aMap.put(RWC_RESPONSE, 					new BtCommandDetails(RWC_RESPONSE, "RWC_RESPONSE", 8));
         aMap.put(VBATT_RESPONSE, 				new BtCommandDetails(VBATT_RESPONSE, "VBATT_RESPONSE", 3));
         aMap.put(BT_FW_VERSION_STR_RESPONSE,		new BtCommandDetails(BT_FW_VERSION_STR_RESPONSE, "BT_FW_VERSION_STR_RESPONSE", -1));
+        aMap.put(AUDIO_STATUS_RESPONSE,			new BtCommandDetails(AUDIO_STATUS_RESPONSE, "AUDIO_STATUS_RESPONSE", AUDIO_STATUS_LENGTH));
         
+        aMap.put(EVENT_CHANNEL_STATUS_RESPONSE,	new BtCommandDetails(EVENT_CHANNEL_STATUS_RESPONSE, "EVENT_CHANNEL_STATUS_RESPONSE", EventChannelStatus.LENGTH));
+
         mBtResponseMap = Collections.unmodifiableMap(aMap);
     }
 	
@@ -532,6 +610,19 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	public static final int NOTIFICATION_SHIMMER_START_STREAMING = 1;
 	public static final int NOTIFICATION_SHIMMER_STATE_CHANGE = 3;
 	public static final int NOTIFICATION_SHIMMER_STOP_STREAMING = 0; //<--????
+	/**
+	 * DEV-1525: sent once per connection, as a MSG_IDENTIFIER_NOTIFICATION_MESSAGE, when the
+	 * Shimmer3's low-noise accel still has the pre-2025 default calibration (offset 2253,
+	 * sensitivity 92). The text to show is SensorKionixAccel.STALE_LN_ACCEL_DEFAULT_WARNING;
+	 * see ShimmerObject.isLnAccelCalibrationStaleDefault().
+	 */
+	public static final int NOTIFICATION_SHIMMER_LN_ACCEL_STALE_DEFAULT_CALIBRATION = 4;
+
+	@Override
+	protected void onLnAccelCalibrationStaleDefault() {
+		CallbackObject callBackObject = new CallbackObject(NOTIFICATION_SHIMMER_LN_ACCEL_STALE_DEFAULT_CALIBRATION, getMacId(), getComPort());
+		sendCallBackMsg(MSG_IDENTIFIER_NOTIFICATION_MESSAGE, callBackObject);
+	}
 
 
 	public ShimmerBluetooth() {
@@ -840,7 +931,18 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 				if(byteBuffer!=null){
 					mNumberofTXRetriesCount = 0;
 					setIamAlive(true);
-					
+
+					/* An event record frame sent before the ACK: take it and keep
+					 * waiting. The firmware never holds a reply back for one, but a
+					 * frame already queued can go out first (DEV-971). */
+					if(byteBuffer[0]==INSTREAM_CMD_RESPONSE && mEventFramesPossible) {
+						byte[] subtype = readBytes(1, INSTREAM_CMD_RESPONSE);
+						if(subtype!=null && subtype[0]==EVENT_RECORD_RESPONSE) {
+							readEventFrameRestFromPort();
+						}
+						return;
+					}
+
 					//TODO: ACK is probably now working for STOP_STREAMING_COMMAND so merge in with others?
 					if(mCurrentCommand==STOP_STREAMING_COMMAND 
 							|| mCurrentCommand==STOP_SDBT_COMMAND) { //due to not receiving the ack from stop streaming command we will skip looking for it.
@@ -858,13 +960,21 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	
 						clearSerialBuffer();
 						
-						hasStopStreaming();					
+						hasStopStreaming();
 						removeInstruction(0);
 						removeAllNulls();
 						if (mCurrentCommand==STOP_SDBT_COMMAND){
-							eventLogAndStreamStatusChanged(mCurrentCommand);	
+							eventLogAndStreamStatusChanged(mCurrentCommand);
 						}
 						setInstructionStackLock(false);
+						// The stop is handled and the STOP retired. The byte that started the handling
+						// must not also go on to the ACK processing below: when it was the unit's ACK,
+						// that retired the next instruction as well, a command queued straight after
+						// stopStreaming() that was never sent (DEV-1306)
+						if((byte)byteBuffer[0]==ACK_COMMAND_PROCESSED){
+							printLogDataForDebugging("Stop handled on its ACK, the first byte back");
+						}
+						return;
 					}
 	//				//TODO: ACK is probably now working for STOP_STREAMING_COMMAND so merge in with others?
 	//				if(mCurrentCommand==STOP_SDBT_COMMAND) { //due to not receiving the ack from stop streaming command we will skip looking for it.
@@ -905,6 +1015,10 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 						if(isKnownSetCommand(mCurrentCommand)){
 							stopTimerCheckForAckOrResp(); //cancel the ack timer
 							
+							//Before the ACK is processed: START_STREAMING's starts the
+							//stream, and the stream parser then takes every byte (DEV-1697)
+							readBareAckCrcFromPort(mCurrentCommand);
+							
 							processAckFromSetCommand(mCurrentCommand);
 							
 							mTransactionCompleted = true;
@@ -920,6 +1034,14 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 						}
 					
 					}
+					/* The Shimmer refused the command. Without this branch the NACK
+					 * was discarded, mWaitForAck stayed true and the instruction stack
+					 * stayed locked until the ACK timer expired and tore the
+					 * connection down - a refusal was indistinguishable from a dead
+					 * link. */
+					else if((byte)byteBuffer[0]==NACK_COMMAND_PROCESSED) {
+						processNackFromCommand();
+					}
 				}
 			}
 		}
@@ -931,11 +1053,37 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 				if(byteBuffer!=null){
 					setIamAlive(true);
 					
+					/* A NACK can arrive here rather than in the ACK state if the
+					 * firmware decides it cannot serve a GET only while building the
+					 * response. Checked before isKnownResponse() so it is handled as a
+					 * refusal rather than falling through to the ACK timeout. */
+					if((byte)byteBuffer[0]==NACK_COMMAND_PROCESSED){
+						processNackFromCommand();
+					}
 					//Check to see whether it is a response byte
-					if(isKnownResponse(byteBuffer[0])){
+					else if(isKnownResponse(byteBuffer[0])){
 						byte responseCommand = byteBuffer[0];
-						
-						processResponseCommand(responseCommand);
+
+						if(responseCommand==INSTREAM_CMD_RESPONSE && mEventFramesPossible) {
+							/* 0x8A can be the reply (a wrapped one such as the status)
+							 * or an event record frame sent before it, which is taken
+							 * and the reply still waited for (DEV-971) */
+							byte[] subtype = readBytes(1, INSTREAM_CMD_RESPONSE);
+							if(subtype==null) {
+								return;
+							}
+							if(subtype[0]==EVENT_RECORD_RESPONSE) {
+								readEventFrameRestFromPort();
+								return;
+							}
+							processInstreamResponse(subtype[0], false);
+							if (mBtCommsCrcModeCurrent != BT_CRC_MODE.OFF) {
+								clearCrcBytesFromBuffer(responseCommand);
+							}
+						}
+						else {
+							processResponseCommand(responseCommand);
+						}
 						//JD: only stop timer after process because there are readbyte opeartions in the processresponsecommand
 						stopTimerCheckForAckOrResp(); //cancel the ack timer
 						mWaitForResponse=false;
@@ -963,16 +1111,38 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			}
 		}
 
-		/** Process LogAndStream INSTREAM_CMD_RESPONSE while not streaming */ 
+		/**
+		 * Process LogAndStream INSTREAM_CMD_RESPONSE while not streaming. Not once an
+		 * ACK processed in the same pass has started the stream: what follows it then
+		 * is stream data, which this would read a byte of and clear (DEV-1697).
+		 */
 		private void processBytesAvailableAndInstreamSupported() {
 			if(isSupportedInStreamCmds()
+					&& !mIsStreaming
 					&& !mWaitForAck 
 					&& !mWaitForResponse 
 					&& bytesAvailableToBeRead()) {
 				
 				byteBuffer=readBytes(1);
 				if(byteBuffer!=null){
-					if(byteBuffer[0]==ACK_COMMAND_PROCESSED) {
+					/* Deliberately log-only: this path runs with no command in
+					 * flight (!mWaitForAck && !mWaitForResponse), so there is no
+					 * transaction to fail and a stray 0xFE must not be turned into a
+					 * refusal. The buffer is cleared below either way. */
+					if(byteBuffer[0]==NACK_COMMAND_PROCESSED) {
+						printLogDataForDebugging("NACK received with no command awaiting a reply - ignored");
+					}
+					/* An event record frame, which comes with no ACK (DEV-971). The
+					 * serial buffer is not cleared after it, since another frame may
+					 * already be behind it. */
+					else if(byteBuffer[0]==INSTREAM_CMD_RESPONSE && mEventFramesPossible) {
+						byte[] subtype = readBytes(1, INSTREAM_CMD_RESPONSE);
+						if(subtype!=null && subtype[0]==EVENT_RECORD_RESPONSE) {
+							readEventFrameRestFromPort();
+							return;
+						}
+					}
+					else if(byteBuffer[0]==ACK_COMMAND_PROCESSED) {
 						printLogDataForDebugging("ACK RECEIVED , Connected State!!");
 						byteBuffer = readBytes(1, INSTREAM_CMD_RESPONSE);
 						if(byteBuffer!=null && byteBuffer[0]==ACK_COMMAND_PROCESSED){ //an android fix.. not fully investigated (JC)
@@ -983,8 +1153,17 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 						}
 					}
 				}
-				
-				clearSerialBuffer();
+
+				/* With the event channel on, records can be queued behind
+				 * anything read here: behind a status push (when a press starts
+				 * logging, say), or behind a bare ACK (the opt-in's ACK, whose
+				 * first record follows its CRC at once). So only the bytes just
+				 * read are dropped, and the rest are left for the next pass;
+				 * clearing the buffer would wipe the records with them
+				 * (DEV-971). */
+				if(!mEventFramesPossible) {
+					clearSerialBuffer();
+				}
 			}
 		}
 
@@ -1046,28 +1225,84 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 					//Then handle the ACK from the last SET command
 					processAckWhileStreaming();
 				}
-				
+
+				//The event channel status, [ACK][0xBA][9], which is not wrapped in 0x8A:
+				//readEventChannelStatus() is not sent while streaming, but one sent just
+				//before a stream started is answered once packets flow (DEV-971)
+				else if(bufferTemp[getPacketSizeWithCrc()+2]==EVENT_CHANNEL_STATUS_RESPONSE
+						&& mWaitForAck && mCurrentCommand==GET_EVENT_CHANNEL_STATUS_COMMAND){
+					byte[] responseData = readBytes(EventChannelStatus.LENGTH, EVENT_CHANNEL_STATUS_RESPONSE);
+					stopTimerCheckForAckOrResp(); //cancel the ack timer
+					mWaitForAck=false;
+					mWaitForResponse=false;
+					if(responseData!=null){
+						if(mBtCommsCrcModeCurrent != BT_CRC_MODE.OFF){
+							clearCrcBytesFromBuffer(EVENT_CHANNEL_STATUS_RESPONSE);
+						}
+						takeEventChannelStatus(responseData);
+					}
+					processDataPacket(bufferTemp);
+					if(getListofInstructions().size()>0){
+						removeInstruction(0);
+					}
+					mTransactionCompleted=true;
+					setInstructionStackLock(false);
+					clearBuffers();
+					return;
+				}
+
 				//this is for LogAndStream support, command is transmitted and ack received
 				else if(isSupportedInStreamCmds() && bufferTemp[getPacketSizeWithCrc()+2]==INSTREAM_CMD_RESPONSE){ 
 					printLogDataForDebugging("COMMAND TXed and ACK RECEIVED IN STREAM");
 					printLogDataForDebugging("INS CMD RESP");
 
-					//Firstly handle the in-stream response
-					stopTimerCheckForAckOrResp(); //cancel the ack timer
-					mWaitForResponse=false;
-					mWaitForAck=false;
+					// The firmware also sends a status response unprompted (on a dock or
+					// undock, the user button, a low-battery stop), so this completes the
+					// command in flight only if the response is that command's reply
+					byte[] inStreamResponseCommand = readBytes(1, INSTREAM_CMD_RESPONSE);
 
-					processInstreamResponse(true);
-
-					// Need to remove here because it is an
-					// in-stream response while streaming so not
-					// handled elsewhere
-					if(getListofInstructions().size()>0){
-						removeInstruction(0);
+					// An event record frame has no ACK of its own, so this ACK is a bare
+					// one: the reply to the SET command in flight, such as the opt-in,
+					// which the firmware follows at once with its first record (DEV-971)
+					if(mEventFramesPossible && inStreamResponseCommand!=null
+							&& inStreamResponseCommand[0]==EVENT_RECORD_RESPONSE){
+						processDataPacket(bufferTemp);
+						if(mWaitForAck){
+							processAckWhileStreaming();
+						}
+						else {
+							// Nothing waits for an ACK, so the SET that went last must not be acknowledged again
+							printLogDataForDebugging("ACK with no command awaiting it, before an event record - ignored");
+						}
+						readEventFrameRestFromPort();
+						clearBuffers();
+						return;
 					}
-					
-					mTransactionCompleted=true;
-					setInstructionStackLock(false);
+
+					boolean isReplyToCommandInFlight = inStreamResponseCommand!=null
+							&& isReplyToCommandInFlight(inStreamResponseCommand[0]);
+					if(isReplyToCommandInFlight){
+						stopTimerCheckForAckOrResp(); //cancel the ack timer
+						mWaitForResponse=false;
+						mWaitForAck=false;
+					}
+
+					//Firstly handle the in-stream response
+					if(inStreamResponseCommand!=null){
+						processInstreamResponse(inStreamResponseCommand[0], true);
+					}
+
+					if(isReplyToCommandInFlight){
+						// Need to remove here because it is an
+						// in-stream response while streaming so not
+						// handled elsewhere
+						if(getListofInstructions().size()>0){
+							removeInstruction(0);
+						}
+						
+						mTransactionCompleted=true;
+						setInstructionStackLock(false);
+					}
 
 					//Then process the Data packet
 					processDataPacket(bufferTemp);
@@ -1083,6 +1318,75 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			}
 			
 		} 
+		//Data packet followed by an event record frame, which has no ACK before it
+		//(DEV-971). The packet is taken and the frame left at the start of the
+		//buffer for processEventFrameAtStartOfBuffer().
+		else if(mEventFramesPossible
+				&& bufferTemp[0]==DATA_PACKET
+				&& bufferTemp[getPacketSizeWithCrc()+1]==INSTREAM_CMD_RESPONSE){
+			int packetEnd = getPacketSizeWithCrc()+1;
+			if (mBtCommsCrcModeCurrent != BT_CRC_MODE.OFF) {
+				//The packet's own CRC confirms it
+				if (!checkCrc(bufferTemp, getPacketSize() + 1)) {
+					discardBufferBytesToNextPacket();
+					return;
+				}
+			}
+			else {
+				//With no link CRC, a 0x8A where the next packet should start is
+				//only a frame, and the packet before it only a packet, once the
+				//frame's own CRC checks out. Otherwise the boundary is wrong (a
+				//byte lost, say), and the bytes are discarded as before.
+				int frameLength = EventFrame.getFrameLength(bufferTemp, packetEnd, bufferTemp.length-packetEnd);
+				if (frameLength==EventFrame.NEED_MORE) {
+					return; //wait for the rest of the frame
+				}
+				if (frameLength==EventFrame.NOT_A_FRAME) {
+					discardBufferBytesToNextPacket();
+					return;
+				}
+			}
+			processDataPacket(bufferTemp);
+			clearBytesFromStartOfBuffers(bufferTemp, packetEnd);
+		}
+		//Data packet followed by a NACK (a command refused while streaming, e.g.
+		//any SET blocked by the firmware because it is sensing, or a log start the
+		//device cannot carry out, DEV-1431)
+		else if(bufferTemp[0]==DATA_PACKET
+				&& bufferTemp[getPacketSizeWithCrc()+1]==NACK_COMMAND_PROCESSED){
+
+			//With a link CRC on, the NACK is followed by its own CRC, as a bare ACK
+			//is, rather than by the next packet
+			if(!isBareNackCrcSoFar(bufferTemp)){
+				printLogDataForDebugging("0xFE after a data packet is not a NACK: its CRC does not match");
+				discardBufferBytesToNextPacket();
+				return;
+			}
+			int bareNackEnd = getPacketSizeWithCrc()+2+mBtCommsCrcModeCurrent.getNumCrcBytes();
+			if(bufferTemp.length<bareNackEnd){
+				return; //wait for the rest of the NACK's CRC
+			}
+
+			//Firstly handle the data packet. If its CRC fails, only the packet is
+			//dropped: the NACK's own CRC has already checked out.
+			if(mBtCommsCrcModeCurrent==BT_CRC_MODE.OFF || checkCrc(bufferTemp, getPacketSize()+1)){
+				processDataPacket(bufferTemp);
+			}
+			else {
+				printLogDataForDebugging("CRC error in the data packet before a NACK, packet discarded");
+			}
+			//Exactly the packet, the NACK and its CRC: anything after them is the next frame
+			clearBytesFromStartOfBuffers(bufferTemp, bareNackEnd);
+
+			//Then fail the command in flight. With none, a NACK has nothing to refuse
+			//and is ignored, as it is when not streaming.
+			if(mWaitForAck){
+				processNackFromCommand();
+			}
+			else {
+				printLogDataForDebugging("NACK received while streaming with no command awaiting a reply - ignored");
+			}
+		}
 		//TODO: ACK in bufferTemp[0] not handled
 		//else if
 		else {
@@ -1107,10 +1411,101 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			printLogDataForDebugging("readbyte null");
 		}
 
+		if(processEventFrameAtStartOfBuffer()){
+			return;
+		}
+
+		if(processAckAtStartOfBuffer()){
+			return;
+		}
+
 		//If there is a full packet and the subsequent sequence number of following packet
 		if(mByteArrayOutputStream.size()>=getPacketSizeWithCrc()+2){ // +2 because there are two acks
 			processPacket();
-		} 
+		}
+	}
+
+	/**
+	 * Handles an ACK at the very start of the buffer, with no data packet before
+	 * it. The unit sends one when it answers while its data packets are paused, as
+	 * they are for about 100 ms while it closes its SD file after
+	 * STOP_LOGGING_ONLY_COMMAND (DEV-1291). processPacket() only looks for an ACK
+	 * after a data packet, so it threw such a reply away; the command then timed
+	 * out, and the timeout dropped every queued instruction.
+	 * <p>
+	 * It is taken only while a command waits for its ACK, and only when the bytes
+	 * after it are what that command expects: its own in-stream reply (FF 8A and
+	 * then its response opcode), or for a SET command a bare ACK whose link CRC
+	 * checks out. A 0xFF data byte the parser resyncs onto is therefore not taken
+	 * for one. Without a link CRC a bare ACK can't be told from a data byte, but
+	 * then the previous ACK isn't processed until the stream resumes either, so the
+	 * next command never goes out during the pause.
+	 *
+	 * @return true while the bytes so far are taken, or may still turn out to be
+	 *         such an ACK. The buffer is then at most 3 bytes, too short for
+	 *         processPacket() anyway.
+	 */
+	private boolean processAckAtStartOfBuffer() {
+		if(!mWaitForAck || mByteArrayOutputStream.size()==0){
+			return false;
+		}
+		byte[] bufferTemp = mByteArrayOutputStream.toByteArray();
+		if(bufferTemp[0]!=ACK_COMMAND_PROCESSED){
+			return false;
+		}
+		if(bufferTemp.length==1){
+			return true; //wait for what follows the ACK
+		}
+
+		//The in-stream reply to the GET command in flight
+		if(isSupportedInStreamCmds() && bufferTemp[1]==INSTREAM_CMD_RESPONSE){
+			if(bufferTemp.length==2){
+				return true; //wait for the response opcode
+			}
+			//Or a bare ACK to the SET command in flight, followed by an event record
+			//frame, which has no ACK of its own (DEV-971)
+			if(mEventFramesPossible && bufferTemp[2]==EVENT_RECORD_RESPONSE
+					&& isKnownSetCommand(mCurrentCommand) && mBtCommsCrcModeCurrent==BT_CRC_MODE.OFF){
+				clearBytesFromStartOfBuffers(bufferTemp, 1);
+				processAckWhileStreaming();
+				return true;
+			}
+			if(bufferTemp.length>3 || !isReplyToCommandInFlight(bufferTemp[2])){
+				return false;
+			}
+			printLogDataForDebugging("COMMAND TXed and ACK RECEIVED IN STREAM, with no data packet before it");
+			stopTimerCheckForAckOrResp(); //cancel the ack timer
+			mWaitForResponse=false;
+			mWaitForAck=false;
+
+			//Reads the rest of the response, and its CRC, from the port
+			processInstreamResponse(bufferTemp[2], true);
+
+			if(getListofInstructions().size()>0){
+				removeInstruction(0);
+			}
+			mTransactionCompleted=true;
+			setInstructionStackLock(false);
+			clearBuffers();
+			return true;
+		}
+
+		//A bare ACK to the SET command in flight
+		if(isKnownSetCommand(mCurrentCommand) && mBtCommsCrcModeCurrent!=BT_CRC_MODE.OFF){
+			int numCrcBytes = mBtCommsCrcModeCurrent.getNumCrcBytes();
+			for(int i=1;i<bufferTemp.length && i<=numCrcBytes;i++){
+				if(bufferTemp[i]!=BARE_ACK_CRC[i-1]){
+					return false;
+				}
+			}
+			if(bufferTemp.length<1+numCrcBytes){
+				return true; //wait for the rest of the ACK's CRC
+			}
+			clearBytesFromStartOfBuffers(bufferTemp, 1+numCrcBytes);
+			processAckWhileStreaming();
+			return true;
+		}
+		return false;
 	}
 	
 	private static boolean isKnownResponse(byte response) {
@@ -1159,6 +1554,23 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		return true;
 	}
 	
+	/**
+	 * Whether the bytes received so far after the NACK that follows a data packet
+	 * agree with the CRC on a bare NACK, none of it having arrived counting as
+	 * agreeing. With no link CRC there is nothing to check: a data packet can
+	 * only be followed by another packet's 0x00, an ACK or a NACK.
+	 */
+	private boolean isBareNackCrcSoFar(byte[] bufferTemp) {
+		int crcStart = getPacketSizeWithCrc()+2;
+		int numCrcBytesReceived = Math.min(bufferTemp.length-crcStart, mBtCommsCrcModeCurrent.getNumCrcBytes());
+		for(int i=0;i<numCrcBytesReceived;i++){
+			if(bufferTemp[crcStart+i]!=BARE_NACK_CRC[i]){
+				return false;
+			}
+		}
+		return true;
+	}
+
 	/** Handles a bare ACK received while streaming: the reply to the last SET command */
 	private void processAckWhileStreaming() {
 		if(isKnownSetCommand(mCurrentCommand)){
@@ -1176,6 +1588,46 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	private void clearCrcBytesFromBuffer(byte responseCommand) {
 		byte[] crcBytes = readBytes(mBtCommsCrcModeCurrent.numCrcBytes);
 		consolePrintLn("Clearing CRC bytes:\t\t\t" + btCommandToString(responseCommand) + " " + UtilShimmer.bytesToHexStringWithSpacesFormatted(crcBytes));
+	}
+
+	/**
+	 * Reads the link CRC that follows the bare ACK to a SET command while not
+	 * streaming. The firmware appends the CRC to every reply, a bare ACK included
+	 * (ShimBt_sendRsp, log-and-stream-common Comms/shimmer_bt_uart.c): F4 65, or
+	 * F4 with a 1-byte CRC.
+	 * <p>
+	 * Nothing read it before DEV-1697. It went only because
+	 * processBytesAvailableAndInstreamSupported() read one byte if one was there and
+	 * cleared the port, or the clear before the next command took it. After
+	 * START_STREAMING_COMMAND the stream parser takes the next byte instead, so a CRC
+	 * byte that arrived late (0x65, on a Shimmer3 over Classic from Android) started
+	 * the stream as a parse error.
+	 * <p>
+	 * The firmware applies SET_CRC_COMMAND before it replies, so that command's ACK
+	 * carries the CRC of the mode it sets: none when it turns the CRC off.
+	 *
+	 * @param setCommand the SET command the ACK answers
+	 */
+	private void readBareAckCrcFromPort(byte setCommand) {
+		BT_CRC_MODE crcModeOfAck = mBtCommsCrcModeCurrent;
+		if(setCommand==SET_CRC_COMMAND && getListofInstructions().size()>0 && getListofInstructions().get(0)!=null){
+			crcModeOfAck = BT_CRC_MODE.values()[getListofInstructions().get(0)[1]];
+		}
+		int numCrcBytes = crcModeOfAck.getNumCrcBytes();
+		if(numCrcBytes==0){
+			return;
+		}
+		byte[] crcBytes = readBytes(numCrcBytes, setCommand);
+		if(crcBytes==null){
+			return;
+		}
+		if(Arrays.equals(crcBytes, Arrays.copyOf(BARE_ACK_CRC, numCrcBytes))){
+			consolePrintLn("Clearing CRC bytes:\t\t\tACK to " + btCommandToString(setCommand) + " " + UtilShimmer.bytesToHexStringWithSpacesFormatted(crcBytes));
+		}
+		else {
+			printLogDataForDebugging("Bytes after the ACK to " + btCommandToString(setCommand) + " are not its CRC: "
+					+ UtilShimmer.bytesToHexStringWithSpacesFormatted(crcBytes));
+		}
 	}
 	
 	private static boolean isKnownGetCommand(byte getCmd) {
@@ -1203,75 +1655,98 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		}
 	}
 	
+	/**
+	 * Whether an in-stream response is the reply to the command in flight. The
+	 * protocol matches a reply to its command by the response opcode, never by the
+	 * ACK (log-and-stream-common docs/SHIMMER3_BT_COMMUNICATION_PROTOCOL.md
+	 * section 5.4, rule 2).
+	 */
+	private boolean isReplyToCommandInFlight(byte inStreamResponseCommand) {
+		if(!mWaitForAck && !mWaitForResponse){
+			return false;
+		}
+		BtCommandDetails commandDetails = mBtGetCommandMap.get(mCurrentCommand);
+		return commandDetails!=null && commandDetails.expectedResponse==inStreamResponseCommand;
+	}
+	
 	/** process responses to in-stream response */
 	protected void processInstreamResponse(boolean shouldClearCrcFromBuffer) {
-		boolean responseWasParsed = true;
-		
 		byte[] inStreamResponseCommandBuffer = readBytes(1, INSTREAM_CMD_RESPONSE);
 		if(inStreamResponseCommandBuffer!=null){
-			byte inStreamResponseCommand = inStreamResponseCommandBuffer[0];
-			consolePrintLn("In-stream received = " + btCommandToString(inStreamResponseCommand));
+			processInstreamResponse(inStreamResponseCommandBuffer[0], shouldClearCrcFromBuffer);
+		}
+	}
 	
-			if(inStreamResponseCommand==DIR_RESPONSE){ 
-				byte[] responseData = readBytes(1, inStreamResponseCommand);
-				if(responseData!=null){
-					int directoryNameLength = responseData[0];
-					byte[] bufferDirectoryName = new byte[directoryNameLength];
-					bufferDirectoryName = readBytes(directoryNameLength, inStreamResponseCommand);
-					if(bufferDirectoryName!=null){
-						String tempDirectory = new String(bufferDirectoryName);
-						mDirectoryName = tempDirectory;
-						printLogDataForDebugging("Directory Name = " + mDirectoryName);
-					}
-				}
-			}
-			else if(inStreamResponseCommand==STATUS_RESPONSE){
-				int statusBytesToRead = 0;
-				if(isSupportedUSBPluggedInStatus()) {
-					statusBytesToRead = 2;
-				}else {
-					statusBytesToRead = 1;
-				}
-				byte[] responseData = readBytes(statusBytesToRead, inStreamResponseCommand);
-				if(responseData!=null){
-					parseStatusByte(responseData);
+	/** process an in-stream response whose response command has already been read */
+	protected void processInstreamResponse(byte inStreamResponseCommand, boolean shouldClearCrcFromBuffer) {
+		boolean responseWasParsed = true;
 		
-					if(!isSupportedRtcStateInStatus()){
-						if(!mIsSensing && !isInitialised()){
-							writeRealTimeClock();
-						}
-					} else {
-						//New case to make sure RTC is set if it hasn't been already
-						if(!isSDLogging() && (!isInitialised() || !mIsRtcSet)){
-							writeRealTimeClock();
-						}
+		consolePrintLn("In-stream received = " + btCommandToString(inStreamResponseCommand));
+
+		if(inStreamResponseCommand==DIR_RESPONSE){ 
+			byte[] responseData = readBytes(1, inStreamResponseCommand);
+			if(responseData!=null){
+				int directoryNameLength = responseData[0];
+				byte[] bufferDirectoryName = new byte[directoryNameLength];
+				bufferDirectoryName = readBytes(directoryNameLength, inStreamResponseCommand);
+				if(bufferDirectoryName!=null){
+					String tempDirectory = new String(bufferDirectoryName);
+					mDirectoryName = tempDirectory;
+					printLogDataForDebugging("Directory Name = " + mDirectoryName);
+				}
+			}
+		}
+		else if(inStreamResponseCommand==STATUS_RESPONSE){
+			int statusBytesToRead = 0;
+			if(isSupportedUSBPluggedInStatus()) {
+				statusBytesToRead = 2;
+			}else {
+				statusBytesToRead = 1;
+			}
+			byte[] responseData = readBytes(statusBytesToRead, inStreamResponseCommand);
+			if(responseData!=null){
+				parseStatusByte(responseData);
+	
+				if(!isSupportedRtcStateInStatus()){
+					if(!mIsSensing && !isInitialised()){
+						writeRealTimeClock();
 					}
-					
-					eventLogAndStreamStatusChanged(mCurrentCommand);
+				} else {
+					//New case to make sure RTC is set if it hasn't been already
+					if(!isSDLogging() && (!isInitialised() || !mIsRtcSet)){
+						writeRealTimeClock();
+					}
 				}
-			} 
-			else if(inStreamResponseCommand==VBATT_RESPONSE) {
-				byte[] responseData = readBytes(3, inStreamResponseCommand);
-				if(responseData!=null){
-					ShimmerBattStatusDetails battStatusDetails = new ShimmerBattStatusDetails(((responseData[1]&0xFF)<<8)+(responseData[0]&0xFF),responseData[2]);
-					setBattStatusDetails(battStatusDetails);
-					printLogDataForDebugging("Battery Status:"
-							+ "\tVoltage=" + battStatusDetails.getBattVoltageParsed()
-							+ "\tCharging status=" + battStatusDetails.getChargingStatusParsed()
-							+ "\tBatt %=" + battStatusDetails.getEstimatedChargePercentageParsed());
-				}
+				
+				eventLogAndStreamStatusChanged(mCurrentCommand);
 			}
-			else
-			{
-				responseWasParsed = false;
+		} 
+		else if(inStreamResponseCommand==VBATT_RESPONSE) {
+			byte[] responseData = readBytes(3, inStreamResponseCommand);
+			if(responseData!=null){
+				ShimmerBattStatusDetails battStatusDetails = new ShimmerBattStatusDetails(((responseData[1]&0xFF)<<8)+(responseData[0]&0xFF),responseData[2]);
+				setBattStatusDetails(battStatusDetails);
+				printLogDataForDebugging("Battery Status:"
+						+ "\tVoltage=" + battStatusDetails.getBattVoltageParsed()
+						+ "\tCharging status=" + battStatusDetails.getChargingStatusParsed()
+						+ "\tBatt %=" + battStatusDetails.getEstimatedChargePercentageParsed());
 			}
-			
-			if (shouldClearCrcFromBuffer && mBtCommsCrcModeCurrent != BT_CRC_MODE.OFF && responseWasParsed) {
-				// The driver doesn't currently support checking of CRC bytes on any response
-				// other then data packets but we still need to clear them from the buffer if
-				// CRC is enabled.
-				clearCrcBytesFromBuffer(inStreamResponseCommand);
-			}
+		}
+		else if(inStreamResponseCommand==EVENT_RECORD_RESPONSE && mEventFramesPossible){
+			// Carries its own CRC and never the link CRC, so nothing more to clear
+			readEventFrameRestFromPort();
+			responseWasParsed = false;
+		}
+		else
+		{
+			responseWasParsed = false;
+		}
+		
+		if (shouldClearCrcFromBuffer && mBtCommsCrcModeCurrent != BT_CRC_MODE.OFF && responseWasParsed) {
+			// The driver doesn't currently support checking of CRC bytes on any response
+			// other then data packets but we still need to clear them from the buffer if
+			// CRC is enabled.
+			clearCrcBytesFromBuffer(inStreamResponseCommand);
 		}
 		
 	}
@@ -1423,13 +1898,14 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	}
 	
 	/**
-	 * Next packet start should begin with DATA_PACKET or ACK_COMMAND_PROCESSED byte so skip to that point
+	 * Next packet start should begin with DATA_PACKET, ACK_COMMAND_PROCESSED or
+	 * NACK_COMMAND_PROCESSED byte so skip to that point
 	 */
 	protected void discardBufferBytesToNextPacket(){
 		byte[] bTemp = mByteArrayOutputStream.toByteArray();
 		
-		//Find index of first DATA_PACKET or ACK byte within the buffer
-		int offset = findOffsetOfNextZeroOrFF(bTemp);
+		//Find index of first DATA_PACKET, ACK or NACK byte within the buffer
+		int offset = findOffsetOfNextPacketBoundary(bTemp);
 		//If not found, just skip one byte
 		offset = (offset == -1) ? 1 : offset;
 		
@@ -1443,15 +1919,16 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	}
 	
 	/**
-	 * Finds the offset/index of the next DATA_PACKET (0x00) or ACK_COMMAND_PROCESSED (0xFF) byte.
+	 * Finds the offset/index of the next DATA_PACKET (0x00), ACK_COMMAND_PROCESSED
+	 * (0xFF) or NACK_COMMAND_PROCESSED (0xFE) byte.
 	 * 
 	 * @param buffer a byte array to search within
-	 * @return index of the first 0x00 or 0xFF byte found after position 0, or -1 if not found
+	 * @return index of the first 0x00, 0xFF or 0xFE byte found after position 0, or -1 if not found
 	 */
-	private static int findOffsetOfNextZeroOrFF(byte[] buffer) {
+	private static int findOffsetOfNextPacketBoundary(byte[] buffer) {
 		for (int i = 1; i < buffer.length; i++) {
 			byte b = buffer[i];
-			if (b == 0 || b == (byte) 0xFF)
+			if (b == DATA_PACKET || b == ACK_COMMAND_PROCESSED || b == NACK_COMMAND_PROCESSED)
 				return i;
 		}
 		return -1;
@@ -1831,7 +2308,14 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			}
 		}
 		else if(responseCommand==INSTREAM_CMD_RESPONSE) {
-			processInstreamResponse(false);
+			byte[] inStreamResponseCommand = readBytes(1, INSTREAM_CMD_RESPONSE);
+			if(inStreamResponseCommand!=null){
+				processInstreamResponse(inStreamResponseCommand[0], false);
+				if(inStreamResponseCommand[0]==EVENT_RECORD_RESPONSE && mEventFramesPossible){
+					// An event record frame carries its own CRC and never the link CRC (DEV-971)
+					responseWasParsed = false;
+				}
+			}
 		}
 		else if(responseCommand==LSM303DLHC_ACCEL_LPMODE_RESPONSE) {
 			byte[] responseData = readBytes(1, responseCommand);
@@ -1970,6 +2454,7 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 						//Update calibration dump when all bytes received.
 						if(currentEndAddress>=memReadDetails.mEndMemAddress){
 							calibByteDumpParse(mMemBuffer, CALIB_READ_SOURCE.RADIO_DUMP);
+							warnIfLnAccelCalibrationStaleDefault(); // DEV-1525
 							clearMemReadBuffer(GET_CALIB_DUMP_COMMAND);
 						}
 					}
@@ -1991,6 +2476,21 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			}
 		}
 		
+		else if(responseCommand==AUDIO_STATUS_RESPONSE) {
+			byte[] responseData = readBytes(AUDIO_STATUS_LENGTH, responseCommand);
+			if(responseData!=null) {
+				parseAudioStatus(responseData);
+			}
+		}
+		
+
+		else if(responseCommand==EVENT_CHANNEL_STATUS_RESPONSE) {
+			byte[] responseData = readBytes(EventChannelStatus.LENGTH, responseCommand);
+			if(responseData!=null){
+				takeEventChannelStatus(responseData);
+			}
+		}
+
 		else {
 			consolePrintLn("Unhandled BT response: " + responseCommand);
 			responseWasParsed = false;
@@ -2002,6 +2502,108 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			// CRC is enabled.
 			clearCrcBytesFromBuffer(responseCommand);
 		}
+	}
+	
+	/**
+	 * Unwinds the in-flight transaction after the Shimmer answered a command
+	 * with NACK (0xFE) instead of ACK.
+	 *
+	 * <p>The refused instruction is dropped and the stack advances, as it would
+	 * on an ACK, so one refused command no longer stalls everything queued
+	 * behind it. It is dropped only when it is still queued - a GET's
+	 * instruction is already gone by the time its response is awaited. The
+	 * connection is left up: a refusal means the device declined this command,
+	 * not that the link is gone.
+	 *
+	 * <p>A refused log start is also taken for a log that did not start
+	 * ({@link #processLogStartRefused(byte)}).
+	 *
+	 * <p>A NACK of the event channel's probe ({@link #readEventChannelSupport()})
+	 * is an answer, not a failure: the firmware has no event channel. It is
+	 * unwound the same way, but the application is not told that a command
+	 * was refused. Nor is it for a NACK of the log-start NACK opt-in
+	 * ({@link #writeLogStartNack(boolean)}): the firmware lacks the feature.
+	 *
+	 * <p>Protected because ShimmerAndroidAPI's Shimmer has its own streaming
+	 * parser, which needs to fail the command in flight the same way.
+	 */
+	protected void processNackFromCommand() {
+		stopTimerCheckForAckOrResp(); //cancel the ack timer
+		
+		byte refusedCommand = mCurrentCommand;
+		
+		/* Only the ACK-wait state still has the refused instruction queued: a
+		 * GET's instruction is removed as soon as its ACK arrives, so removing
+		 * one here as well would drop whatever was queued behind it and silently
+		 * skip that command. */
+		boolean instructionStillQueued = mWaitForAck;
+		
+		//Asked before the instruction is removed, since it looks at it
+		boolean eventChannelProbe = instructionStillQueued && isEventChannelProbeInFlight();
+		boolean logStartNackOptIn = instructionStillQueued && getSetFeatureInFlight(SHIMMER_FEATURE.LOG_START_NACK)!=null;
+		printLogDataForDebugging("NACK Received for Command: \t\t" + btCommandToString(mCurrentCommand)
+				+ (eventChannelProbe ? ", no event channel" : "")
+				+ (logStartNackOptIn ? ", no log-start NACK" : ""));
+
+		mWaitForAck=false;
+		mWaitForResponse=false;
+
+		if(eventChannelProbe){
+			setEventChannelSupported(false);
+		}
+		if(logStartNackOptIn){
+			mLogStartNackEnabled = false;
+		}
+		
+		/* Mirror the ACK path's progress report so that an operation containing a
+		 * refused command can still reach its end value.
+		 * BluetoothProgressReportPerDevice.updateProgress() derives the counter
+		 * from the remaining stack size, so this has to be sent before the
+		 * instruction is removed, and only while it is still queued - the
+		 * response-wait path already reported when its ACK arrived and reporting
+		 * twice would skip a count. Without it the counter never reaches
+		 * mProgressEndValue, finishOperation() never fires, and the application
+		 * stays in CONFIGURING/CONNECTING indefinitely. The same three
+		 * timer-driven commands are excluded as on the ACK path. */
+		if(instructionStillQueued
+				&& mCurrentCommand!=GET_STATUS_COMMAND 
+				&& mCurrentCommand!=TEST_CONNECTION_COMMAND 
+				&& mCurrentCommand!=SET_BLINK_LED 
+				&& mOperationUnderway){
+			sendProgressReport(new BluetoothProgressReportPerCmd(mCurrentCommand, getListofInstructions().size(), mMyBluetoothAddress, getComPort()));
+		}
+		
+		//Drop the refused instruction, as the ACK path does for its own command
+		if(instructionStillQueued && getListofInstructions().size()>0){
+			removeInstruction(0);
+		}
+		removeAllNulls();
+		
+		mTransactionCompleted=true;
+		setInstructionStackLock(false);
+
+		if(refusedCommand==START_LOGGING_ONLY_COMMAND || refusedCommand==START_SDBT_COMMAND){
+			processLogStartRefused(refusedCommand);
+		}
+		if(!eventChannelProbe && !logStartNackOptIn){
+			eventCommandRefused(refusedCommand);
+		}
+	}
+	
+	/**
+	 * Called when the Shimmer refused a command with a NACK. The transaction has
+	 * already been unwound and the connection is still up.
+	 *
+	 * <p>Deliberately concrete rather than abstract so that existing subclasses
+	 * keep compiling; override to surface the refusal to the application. A
+	 * refusal is expected in normal use - most SET commands are rejected while
+	 * the device is sensing, and some GETs are rejected for hardware that does
+	 * not have the feature.
+	 *
+	 * @param command the command byte that was refused
+	 */
+	protected void eventCommandRefused(byte command) {
+		//Default: no application-level notification, the log line above stands
 	}
 	
 	// TODO: Consider removing this, replace by SET then GET and let the
@@ -2411,7 +3013,14 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 					InShimmerTest = true;
 				}
 				else if (currentCommand == SET_FEATURE) {
-					// TODO: do something?
+					if(isEventChannelProbeInFlight()) {
+						// Only firmware with the event channel ACKs FEATURE_EVENT_STREAM
+						setEventChannelSupported(true);
+					}
+					byte[] logStartNack = getSetFeatureInFlight(SHIMMER_FEATURE.LOG_START_NACK);
+					if(logStartNack!=null) {
+						mLogStartNackEnabled = logStartNack.length>2 && logStartNack[2]!=0;
+					}
 				}
 				else {
 					//unhandled set command
@@ -2572,9 +3181,16 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		
 		if(statusByte.length > 1) {
 			setIsUsbPluggedIn(((statusByte[1] & (0x01 << 0)) > 0)? true:false);
-			
-			consolePrintLn("\nStatus Response = \n" + UtilShimmer.byteToHexStringFormatted(statusByte[1]) 
-			+ "\t" + "IsUsbPluggedIn = " + isUsbPluggedIn());
+			// earlier firmware sends 0 in the audio bits
+			if(isSupportedAudioStatus()) {
+				setIsAudioRecording((statusByte[1] & (0x01 << 1)) > 0);
+				setIsAudioFault((statusByte[1] & (0x01 << 2)) > 0);
+			}
+
+			consolePrintLn("\nStatus Response = \n" + UtilShimmer.byteToHexStringFormatted(statusByte[1])
+			+ "\t" + "IsUsbPluggedIn = " + isUsbPluggedIn()
+			+ "\t" + "IsAudioRecording = " + isAudioRecording()
+			+ "\t" + "IsAudioFault = " + isAudioFault());
 			
 		}
 		
@@ -2597,6 +3213,11 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	
 	public boolean isSupportedUSBPluggedInStatus() {
 		return isThisVerCompatibleWith(HW_ID.SHIMMER_3R, FW_ID.LOGANDSTREAM, 1,0, 24);
+	}
+
+	/** Status byte 1 bits 1-2, audio recording and audio fault: LogAndStream_Shimmer3R v1.01.026 or later */
+	public boolean isSupportedAudioStatus() {
+		return isVerCompatibleWithAnyOf(Configuration.Shimmer3.CompatibilityInfoForMaps.listOfCompatibleVersionInfoSoundLevel);
 	}
 	
 	protected boolean isSupportedInStreamCmds() {
@@ -2649,6 +3270,7 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		//InstructionsThread instructionsThread = new InstructionsThread();
 		//instructionsThread.start();
 		clearShimmerVersionObjectAndCreateSensorMaps();
+		resetLnAccelCalibrationStaleDefaultWarning();
 		resetCurrentCrcMode();
 		
 		stopTimerReadStatus();
@@ -2755,6 +3377,17 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			writeSetFeatureCommand(SHIMMER_FEATURE.RN4678_ERROR_DETECTION.ordinal(), 1);
 		}
 		
+		// The firmware may have changed since the last connection
+		setEventChannelSupported(null);
+		resetEventChannelConnectionState();
+		readEventChannelSupport();
+
+		// Cleared by the firmware on every connect, so asked for on every connect
+		mLogStartNackEnabled = null;
+		if (LOG_START_NACK_OPT_IN_ON_CONNECT) {
+			writeLogStartNack(true);
+		}
+
 		if (isSetupDeviceWhileConnecting()){
 			if(mFixedShimmerConfigMode!=null && mFixedShimmerConfigMode!=FIXED_SHIMMER_CONFIG_MODE.NONE){
 				boolean triggerConfig = setFixedConfigWhenConnecting();
@@ -2824,6 +3457,10 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			readBtFwVersion();
 		}
 		
+		if(isAudioStatusToAsk()) {
+			readAudioStatus();
+		}
+		
 		//TODO this could actually be causing a lot of misunderstanding and a disconnect between what the user thinks is set and what is actually set.
 		// Only read calibration dump over bluetooth if the Shimmer3 is not
 		// docked as the Shimmer3 won't have access to the SD card. The Shimmer3R does.
@@ -2879,6 +3516,14 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	@Override
 	public void operationPrepare(){
 		stopAllTimers();
+
+		// Let a command already sent finish first. Clearing the list now would remove it while it is
+		// still in flight, and its reply, which retires the head of the list (removeInstruction(0)),
+		// would then remove this operation's first instruction in its place. After stopStreaming() the
+		// STOP is in flight for about 400 ms, as its stop handling sleeps that long, so a configuration
+		// started straight after a stop lost its first SET_INFOMEM, the chunk that holds the sampling
+		// rate (DEV-1306).
+		waitForInstructionInFlight(OPERATION_PREPARE_WAIT_MS);
 
 		//make sure no more instructions
 		//shouldnt matter since the configuration are being rewritten by consensys
@@ -2967,6 +3612,11 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		mSync=true; // a backup sync done every time you start streaming
 	}
 	
+	/**
+	 * Starts SD logging, writing the PC's time to the clock first. On a Shimmer3R that is streaming
+	 * the clock isn't written (see isRealTimeClockWriteBlocked()), and logging starts on the clock
+	 * the connect sequence set.
+	 */
 	@Override
 	public void startSDLogging(){
 		//Shouldn't be logging anyway but just incase.
@@ -3106,6 +3756,19 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 				}
 				
 
+				//firmware without audio leaves it unanswered, which says the unit records none
+				if(mCurrentCommand==GET_AUDIO_STATUS_COMMAND){
+					setIsAudioStatusAnswered(false);
+					mWaitForAck=false;
+					mWaitForResponse=false;
+					
+					removeInstruction(0);
+					mTransactionCompleted = true;
+					setInstructionStackLock(false);
+					
+					return;
+				}
+
 				if(mCurrentCommand==GET_FW_VERSION_COMMAND){
 					setShimmerVersionObjectAndCreateSensorMap(new ShimmerVerObject(HW_ID.SHIMMER_2R, FW_ID.BOILER_PLATE, 0, 1, 0));
 					
@@ -3168,6 +3831,53 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 //		//NOT USED
 //	}
 	
+	/**
+	 * A log start the device refused with a NACK (DEV-1431), its transaction already unwound by
+	 * {@link #processNackFromCommand()}.
+	 * <p>
+	 * The firmware starts a log only when the device is undocked, off USB power, has an SD card in
+	 * with no file error and has logging turned on in its configuration, and firmware that refuses
+	 * a start it cannot carry out starts nothing: after START_SDBT the device is not streaming
+	 * either. It refuses START_LOGGING_ONLY in the middle of a stream the same way, the NACK then
+	 * coming between two data packets. Earlier firmware ACKs such a start instead and does
+	 * nothing, so there the status bits are what tell.
+	 * <p>
+	 * Without this, a refusal ended as an unanswered start does: the ACK timer's special case
+	 * (checkForAckOrRespTask) took START_LOGGING_ONLY for started. Here the device is left not
+	 * logging, the status reads that startDataLogAndStreaming() stopped start again, and
+	 * {@link #eventLogStartRefused(byte)} says so.
+	 *
+	 * @param refused the start that was refused
+	 */
+	private void processLogStartRefused(byte refused) {
+		printLogDataForDebugging(btCommandToString(refused) + " refused: the device cannot log now");
+		setIsSDLogging(false);
+		if(refused==START_SDBT_COMMAND){
+			// After the refused start is retired: the first read is immediate, and skipped while
+			// any instruction is still queued
+			startTimerReadStatus();
+		}
+		eventLogStartRefused(refused);
+	}
+
+	/** What {@link #eventLogStartRefused(byte)} passes to {@link #sendStatusMSGtoUI(String)} by default. */
+	public static final String LOG_START_REFUSED_MESSAGE = "The Shimmer refused to start logging to its SD card. "
+			+ "It logs only when undocked, off USB power, with an SD card in and no SD file error, "
+			+ "and with logging turned on in its configuration.";
+
+	/**
+	 * The device refused a log start (START_LOGGING_ONLY_COMMAND or START_SDBT_COMMAND) with a NACK:
+	 * it is not logging. After START_SDBT it is not streaming either; a stream that was running when
+	 * START_LOGGING_ONLY was sent goes on. {@link #eventCommandRefused(byte)} is called for it too,
+	 * after this. By default the reason goes to
+	 * {@link #sendStatusMSGtoUI(String)}; override to tell the user another way.
+	 *
+	 * @param command the start that was refused
+	 */
+	protected void eventLogStartRefused(byte command) {
+		sendStatusMSGtoUI(LOG_START_REFUSED_MESSAGE);
+	}
+
 	private void killConnection(){
 		printLogDataForDebugging("Killing Connection");
 		stop(); //If command fail exit device 
@@ -3575,6 +4285,22 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 			writeInstruction(GET_STATUS_COMMAND);
 			consolePrintLn("GET_STATUS_COMMAND Instruction added to the list");
 		}
+	}
+
+	/** v1.01.025 development builds may record audio; later releases do by version, so are not asked */
+	public boolean isAudioStatusToAsk() {
+		return isVerCompatibleWithAnyOf(Configuration.Shimmer3.configOptionAudioMode.mListOfCompatibleVersionInfo) && !isSupportedAudioStatus();
+	}
+
+	public void readAudioStatus() {
+		writeInstruction(GET_AUDIO_STATUS_COMMAND);
+	}
+
+	/** AUDIO_STATUS_RESPONSE (log-and-stream-common SHIMMER3R_AUDIO.md §5): byte 2 the state, 2 recording; byte 3 the fault, 0 none */
+	protected void parseAudioStatus(byte[] audioStatus) {
+		setIsAudioStatusAnswered(true);
+		setIsAudioRecording(audioStatus[2] == AUDIO_STATE_RECORDING);
+		setIsAudioFault(audioStatus[3] != 0);
 	}
 
 	public void readBtFwVersion() {
@@ -4083,11 +4809,17 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		}
 	}
 	
-	/**Gets pc time and writes the 8 byte value to shimmer device
-	 * 
+	/**
+	 * Queues a write of the PC's time to the Shimmer's real-world clock; the time is read just before
+	 * the command is sent. Nothing is queued for a Shimmer3R that is streaming (see
+	 * isRealTimeClockWriteBlocked()): the connect sequence sets the clock instead.
 	 */
 	public void writeRealTimeClock(){
 		if(getFirmwareIdentifier()==FW_ID.LOGANDSTREAM){
+			if(isRealTimeClockWriteBlocked()){
+				printLogDataForDebugging("SET_RWC_COMMAND not queued: the Shimmer3R is streaming (DEV-1337)");
+				return;
+			}
 			//Just fill empty bytes here for RTC, set them just before writing to Shimmer
 		    byte[] bytearraycommand= new byte[9];
 			bytearraycommand[0]=SET_RWC_COMMAND;
@@ -4095,6 +4827,20 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		}
 	}
 	
+	/**
+	 * Whether a clock write must not be queued now. On a Shimmer3R the counter that stamps each
+	 * streamed packet is the real-world clock, so setting the clock mid-stream steps it: packets come
+	 * out off the sample grid and sometimes behind the one before, and a step back beyond the
+	 * timestamp unwrap's reorder window reads as a counter wrap, stamping the rest of the session
+	 * 512 s late (DEV-1245, firmware). So the clock is not written to a streaming Shimmer3R
+	 * (DEV-1337). The connect sequence sets it, and if a status reply shows it unset, it is written at
+	 * the next reply while the unit isn't streaming. A Shimmer3 keeps its timestamps in order across
+	 * a clock write, so it is still written there.
+	 */
+	protected boolean isRealTimeClockWriteBlocked() {
+		return mIsStreaming && getHardwareVersion()==HW_ID.SHIMMER_3R;
+	}
+
 	public void readGyroRange() {
 		writeInstruction(GET_MPU9150_GYRO_RANGE_COMMAND);
 	}
@@ -4406,7 +5152,10 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	 */
 	public void writeEXGConfiguration(byte[] reg, EXG_CHIP_INDEX chipID){
 		if((getFirmwareVersionInternal() >=8 && getFirmwareVersionCode()==2) || getFirmwareVersionCode()>2){
-			writeInstruction(new byte[]{SET_EXG_REGS_COMMAND,(byte)(chipID.ordinal()),0,10,reg[0],reg[1],reg[2],reg[3],reg[4],reg[5],reg[6],reg[7],reg[8],reg[9]});
+			//CONFIG2 bit 4 (VREF_4V) is always written as 0: the reference stays at 2.42 V, as no
+			//Shimmer ExG board has the 5 V analog supply 4.033 V needs (DEV-1692)
+			byte config2 = (byte) (reg[1] & ~0x10);
+			writeInstruction(new byte[]{SET_EXG_REGS_COMMAND,(byte)(chipID.ordinal()),0,10,reg[0],config2,reg[2],reg[3],reg[4],reg[5],reg[6],reg[7],reg[8],reg[9]});
 		}
 	}
 	
@@ -4746,7 +5495,36 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 
 	public void writeConfigBytes(boolean readBackAfter){
 		if(this.getFirmwareVersionCode()>=6){
-			writeConfigBytes(mConfigByteLayout.MSP430_5XX_INFOMEM_D_ADDRESS, generateConfigBytesForWritingToShimmer(), mConfigByteLayout.MSP430_5XX_INFOMEM_LAST_ADDRESS, readBackAfter);
+			byte[] configBytes = generateConfigBytesForWritingToShimmer();
+			// Bytes the driver does not have from this Shimmer, as when a
+			// configuration is written on connect before it is read. They
+			// are skipped, so that the Shimmer keeps its own. Only on
+			// firmware that can have byte 232: older firmware is still
+			// written in whole chunks.
+			List<Integer> skipIndexes = new ArrayList<Integer>();
+			if(mConfigByteLayout instanceof ConfigByteLayoutShimmer3){
+				ConfigByteLayoutShimmer3 configByteLayoutCast = (ConfigByteLayoutShimmer3) mConfigByteLayout;
+				if(configByteLayoutCast.idxButtonLogMode>0){
+					// Byte 232 (DEV-971), neither read nor set
+					if(!isButtonLogModeKnown()){
+						skipIndexes.add(configByteLayoutCast.idxButtonLogMode);
+					}
+					// Byte 233 (DEV-99, DEV-1413) on a Shimmer3R, neither read
+					// nor set (the sound level or the audio mode)
+					if(configByteLayoutCast.idxAudioConfig>0 && !isAudioConfigKnown()){
+						skipIndexes.add(configByteLayoutCast.idxAudioConfig);
+					}
+				}
+			}
+			if(!skipIndexes.isEmpty()){
+				writeMem(SET_INFOMEM_COMMAND, mConfigByteLayout.MSP430_5XX_INFOMEM_D_ADDRESS, configBytes, mConfigByteLayout.MSP430_5XX_INFOMEM_LAST_ADDRESS, skipIndexes);
+				if(readBackAfter){
+					readConfigBytes();
+				}
+			}
+			else {
+				writeConfigBytes(mConfigByteLayout.MSP430_5XX_INFOMEM_D_ADDRESS, configBytes, mConfigByteLayout.MSP430_5XX_INFOMEM_LAST_ADDRESS, readBackAfter);
+			}
 		}
 	}
 
@@ -4767,6 +5545,19 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	}
 
 	public void writeMem(int command, int startAddress, byte[] buf, int maxMemAddress){
+		writeMem(command, startAddress, buf, maxMemAddress, Collections.<Integer>emptyList());
+	}
+
+	/**
+	 * Writes buf in chunks of up to 128 bytes, as {@link #writeMem(int, int, byte[], int)}
+	 * does, but leaves out the bytes at skipIndexes: a chunk holding any goes
+	 * as the runs of bytes between them, each at its own address. Every other
+	 * chunk starts where it would have, which matters to the firmware for the
+	 * chunks at 0 and 128.
+	 *
+	 * @param skipIndexes the indexes into buf of the bytes not to write, empty to write them all
+	 */
+	private void writeMem(int command, int startAddress, byte[] buf, int maxMemAddress, List<Integer> skipIndexes){
 		this.mNumOfMemSetCmds  = 0;
 		
 		if(this.getFirmwareVersionCode()>=6){
@@ -4790,10 +5581,18 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 						currentPacketNumBytes = numBytesRemaining;
 					}
 
-					byte[] infoSegBuf = Arrays.copyOfRange(buf, currentBytePointer, currentBytePointer + currentPacketNumBytes);
-
-					writeMemCommand(command, currentStartAddr, infoSegBuf);
-					mNumOfMemSetCmds += 1;
+					// The chunk, or its runs between the bytes skipped
+					int chunkEnd = currentBytePointer + currentPacketNumBytes;
+					int runStart = currentBytePointer;
+					for(int i=currentBytePointer;i<=chunkEnd;i++){
+						if(i==chunkEnd || skipIndexes.contains(i)){
+							if(i>runStart){
+								writeMemCommand(command, currentStartAddr + (runStart-currentBytePointer), Arrays.copyOfRange(buf, runStart, i));
+								mNumOfMemSetCmds += 1;
+							}
+							runStart = i+1;
+						}
+					}
 
 					currentStartAddr += currentPacketNumBytes;
 					numBytesRemaining -= currentPacketNumBytes;
@@ -4842,6 +5641,299 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 	 */
 	public void writeSetFeatureCommand(int feature, int setting){
 		writeInstruction(new byte[]{SET_FEATURE, (byte)feature, (byte)setting});
+	}
+
+	/**
+	 * Asks the Shimmer whether its firmware has the event channel, and with it
+	 * configuration byte 232 (DEV-971): SET_FEATURE with FEATURE_EVENT_STREAM
+	 * and 0, which changes nothing, since a connection starts opted out.
+	 * Firmware with the event channel ACKs it and firmware without NACKs it;
+	 * {@link #isEventChannelSupported()} has the answer. LogAndStream_Shimmer3R
+	 * v1.01.026 is the first Shimmer3R release with the event channel, and no
+	 * Shimmer3 release has it yet. The builds before a release report the
+	 * release before them, so the driver asks rather than going by the version.
+	 * <p>
+	 * Firmware older than SET_FEATURE is not asked, and has no event channel.
+	 * Nor is a Shimmer that is streaming, where a NACK is not yet handled.
+	 */
+	public void readEventChannelSupport() {
+		if(!getShimmerVerObject().isSupportedSetFeature()) {
+			setEventChannelSupported(false);
+		}
+		else if(!isStreaming()) {
+			writeSetFeatureCommand(SHIMMER_FEATURE.EVENT_STREAM.ordinal(), 0);
+		}
+	}
+
+	/** Whether the command awaiting its ACK is SET_FEATURE for FEATURE_EVENT_STREAM, which tells whether the event channel is there */
+	private boolean isEventChannelProbeInFlight() {
+		return getSetFeatureInFlight(SHIMMER_FEATURE.EVENT_STREAM)!=null;
+	}
+
+	/** The SET_FEATURE instruction for this feature when it is the command awaiting its ACK, otherwise null */
+	private byte[] getSetFeatureInFlight(SHIMMER_FEATURE feature) {
+		if(mCurrentCommand!=SET_FEATURE) {
+			return null;
+		}
+		List<byte[]> instructions = getListofInstructions();
+		if(instructions.isEmpty()) {
+			return null;
+		}
+		byte[] instruction = instructions.get(0);
+		if(instruction!=null && instruction.length>1
+				&& instruction[0]==SET_FEATURE
+				&& instruction[1]==(byte) feature.ordinal()) {
+			return instruction;
+		}
+		return null;
+	}
+
+	/**
+	 * Opts this connection in to, or out of, the NACK of a refused log start
+	 * (DEV-1701): SET_FEATURE with FEATURE_LOG_START_NACK. Opted in, the
+	 * firmware NACKs a START_LOGGING_ONLY or START_SDBT that cannot start a log
+	 * (docked, on USB power, no SD card, an SD file error, logging off in the
+	 * configuration), and {@link #eventLogStartRefused(byte)} says so. Opted
+	 * out, as every connection starts, it ACKs such a start and starts nothing.
+	 * <p>
+	 * The connect sequence opts in (see {@link #LOG_START_NACK_OPT_IN_ON_CONNECT}).
+	 * It lasts for this connection only: the firmware clears it on connect and
+	 * on disconnect. Firmware with SET_FEATURE but not this feature NACKs it;
+	 * that is an answer, not a refusal, so the application is not told and
+	 * {@link #isLogStartNackEnabled()} turns FALSE.
+	 *
+	 * @return false, and nothing is sent, when the firmware is older than
+	 *         SET_FEATURE (LogAndStream_Shimmer3R v1.0.52, LogAndStream_Shimmer3
+	 *         v1.0.17), which would take the bytes after 0xB7 as commands
+	 */
+	public boolean writeLogStartNack(boolean enable) {
+		if(!getShimmerVerObject().isSupportedSetFeature()) {
+			mLogStartNackEnabled = false;
+			return false;
+		}
+		writeSetFeatureCommand(SHIMMER_FEATURE.LOG_START_NACK.ordinal(), enable? 1:0);
+		return true;
+	}
+
+	/**
+	 * Whether the firmware NACKs a refused log start on this connection: TRUE
+	 * once it ACKed {@link #writeLogStartNack(boolean)}'s opt-in, FALSE once it
+	 * ACKed an opt-out, NACKed the feature, or is older than SET_FEATURE, null
+	 * until it has answered.
+	 */
+	public Boolean isLogStartNackEnabled() {
+		return mLogStartNackEnabled;
+	}
+
+	/**
+	 * Opts this connection in to, or out of, the event channel's records
+	 * (DEV-971): SET_FEATURE with FEATURE_EVENT_STREAM. Once in, every button and
+	 * TTL record reaches each {@link EventChannelListener}, starting with the
+	 * inputs' state at the opt-in, whether or not the Shimmer is streaming or
+	 * logging.
+	 * <p>
+	 * It lasts for this connection only: the firmware clears it on connect and
+	 * on disconnect, so call it again after every reconnection. It enables no
+	 * input, since configuration byte 232 decides which are recorded, but it
+	 * does arm an enabled TTL input outside a logging session.
+	 * <p>
+	 * Android's {@code Shimmer.java} has its own streaming parser, which does
+	 * not know the record frame: don't opt in there until it is ported.
+	 *
+	 * @return false, and nothing is sent, when the firmware is older than
+	 *         SET_FEATURE or is known not to have the event channel
+	 */
+	public boolean writeEventStream(boolean enable) {
+		if(!getShimmerVerObject().isSupportedSetFeature() || Boolean.FALSE.equals(isEventChannelSupported())) {
+			return false;
+		}
+		/* Before the write, not after the ACK: the firmware sends the first
+		 * record straight after its ACK */
+		if(enable) {
+			mEventFramesPossible = true;
+		}
+		mEventStreamRequested = enable;
+		writeSetFeatureCommand(SHIMMER_FEATURE.EVENT_STREAM.ordinal(), enable? 1:0);
+		return true;
+	}
+
+	/** Whether this connection asked for the event channel's records with {@link #writeEventStream(boolean)} */
+	public boolean isEventStreamRequested() {
+		return mEventStreamRequested;
+	}
+
+	/**
+	 * Asks for the event channel's status, GET_EVENT_CHANNEL_STATUS_COMMAND
+	 * (0xB9). The answer goes to each {@link EventChannelListener} and to
+	 * {@link #getEventChannelStatus()}.
+	 * <p>
+	 * Only sent to a Shimmer known to have the event channel, since firmware
+	 * without it does not answer, and only while it is not streaming: the reply,
+	 * {@code [ACK][0xBA][status x 9]}, is not wrapped in 0x8A as replies sent
+	 * between data packets are, so the streaming parser could not tell it from
+	 * a packet.
+	 *
+	 * @return whether it was sent
+	 */
+	public boolean readEventChannelStatus() {
+		if(!Boolean.TRUE.equals(isEventChannelSupported()) || isStreaming() || isStreamStartQueued()) {
+			return false;
+		}
+		writeInstruction(new byte[]{GET_EVENT_CHANNEL_STATUS_COMMAND});
+		return true;
+	}
+
+	/**
+	 * Whether a start of streaming is queued or in flight: the instruction list
+	 * keeps a command until it is answered, and isStreaming() turns true only
+	 * then. A status read queued behind it would be answered between data packets.
+	 */
+	private boolean isStreamStartQueued() {
+		List<byte[]> instructions = getListofInstructions();
+		synchronized(instructions){
+			for(byte[] instruction:instructions){
+				if(instruction!=null && instruction.length>0
+						&& (instruction[0]==START_STREAMING_COMMAND || instruction[0]==START_SDBT_COMMAND)){
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/** The last answer to {@link #readEventChannelStatus()}, or null */
+	public EventChannelStatus getEventChannelStatus() {
+		return mEventChannelStatus;
+	}
+
+	/** Event record frames taken on this connection */
+	public int getEventFramesReceived() {
+		return mEventFramesReceived;
+	}
+
+	/** Event record frames dropped on this connection because their CRC did not check out */
+	public int getEventFramesBadCrc() {
+		return mEventFramesBadCrc;
+	}
+
+	public void addEventChannelListener(EventChannelListener listener) {
+		if(listener!=null && !getEventChannelListeners().contains(listener)) {
+			getEventChannelListeners().add(listener);
+		}
+	}
+
+	public void removeEventChannelListener(EventChannelListener listener) {
+		getEventChannelListeners().remove(listener);
+	}
+
+	private List<EventChannelListener> getEventChannelListeners() {
+		if(mEventChannelListeners==null) {
+			// null after deserialisation, since the list is transient
+			mEventChannelListeners = new CopyOnWriteArrayList<EventChannelListener>();
+		}
+		return mEventChannelListeners;
+	}
+
+	/** Clears the event channel's per-connection state: the firmware clears the opt-in on every connect */
+	protected void resetEventChannelConnectionState() {
+		mEventFramesPossible = false;
+		mEventStreamRequested = false;
+		mEventChannelStatus = null;
+		mEventFramesReceived = 0;
+		mEventFramesBadCrc = 0;
+	}
+
+	/**
+	 * While streaming: takes an event record frame at the start of the buffer,
+	 * {@code [0x8A][0xBB][len][record][CRC-16]} with no ACK before it. A frame
+	 * is only taken once its own CRC checks out.
+	 *
+	 * @return true while the bytes so far are taken, or may still turn out to be
+	 *         a frame
+	 */
+	private boolean processEventFrameAtStartOfBuffer() {
+		if(!mEventFramesPossible || mByteArrayOutputStream.size()==0) {
+			return false;
+		}
+		byte[] bufferTemp = mByteArrayOutputStream.toByteArray();
+		if(bufferTemp[0]!=INSTREAM_CMD_RESPONSE) {
+			return false;
+		}
+		int frameLength = EventFrame.getFrameLength(bufferTemp, 0, bufferTemp.length);
+		if(frameLength==EventFrame.NEED_MORE) {
+			return true;
+		}
+		if(frameLength==EventFrame.NOT_A_FRAME) {
+			if(bufferTemp.length>=EventFrame.HEAD_LENGTH && bufferTemp[1]==EVENT_RECORD_RESPONSE) {
+				mEventFramesBadCrc++;
+				printLogDataForDebugging("Event record frame discarded, its CRC does not check out: "
+						+ UtilShimmer.bytesToHexStringWithSpacesFormatted(bufferTemp));
+			}
+			return false;
+		}
+		dispatchEventRecord(EventRecord.parse(bufferTemp, EventFrame.HEAD_LENGTH));
+		clearBytesFromStartOfBuffers(bufferTemp, frameLength);
+		return true;
+	}
+
+	/**
+	 * Reads the rest of an event record frame off the port, once its 0x8A and
+	 * 0xBB have been read, and hands the record on if its CRC checks out.
+	 */
+	private void readEventFrameRestFromPort() {
+		byte[] lengthByte = readBytes(1, EVENT_RECORD_RESPONSE);
+		if(lengthByte==null) {
+			return;
+		}
+		int recordLength = lengthByte[0]&0xFF;
+		if(recordLength<EventRecord.LENGTH || recordLength>EventFrame.MAX_RECORD_LENGTH) {
+			mEventFramesBadCrc++;
+			printLogDataForDebugging("0x8A 0xBB with a record length of " + recordLength + " is not an event record frame");
+			return;
+		}
+		byte[] rest = readBytes(recordLength+EventFrame.CRC_LENGTH, EVENT_RECORD_RESPONSE);
+		if(rest==null) {
+			return;
+		}
+		byte[] frame = new byte[EventFrame.HEAD_LENGTH+rest.length];
+		frame[0] = INSTREAM_CMD_RESPONSE;
+		frame[1] = EVENT_RECORD_RESPONSE;
+		frame[2] = lengthByte[0];
+		System.arraycopy(rest, 0, frame, EventFrame.HEAD_LENGTH, rest.length);
+		EventRecord record = EventFrame.parse(frame, 0);
+		if(record==null) {
+			mEventFramesBadCrc++;
+			printLogDataForDebugging("Event record frame discarded, its CRC does not check out: "
+					+ UtilShimmer.bytesToHexStringWithSpacesFormatted(frame));
+			return;
+		}
+		dispatchEventRecord(record);
+	}
+
+	/** Keeps the event channel status's 9 bytes and hands them to each listener */
+	private void takeEventChannelStatus(byte[] responseData) {
+		EventChannelStatus status = EventChannelStatus.parse(responseData, 0);
+		mEventChannelStatus = status;
+		printLogDataForDebugging("Event channel status:\t" + status);
+		for(EventChannelListener listener:getEventChannelListeners()){
+			try {
+				listener.onEventChannelStatus(this, status);
+			} catch (RuntimeException e) {
+				printLogDataForDebugging("Event channel listener threw: " + e);
+			}
+		}
+	}
+
+	private void dispatchEventRecord(EventRecord record) {
+		mEventFramesReceived++;
+		printLogDataForDebugging("Event record:\t" + record);
+		for(EventChannelListener listener:getEventChannelListeners()) {
+			try {
+				listener.onEventRecord(this, record);
+			} catch (RuntimeException e) {
+				printLogDataForDebugging("Event channel listener threw: " + e);
+			}
+		}
 	}
 
 	//endregion --------- READ/WRITE FUNCTIONS --------- 
@@ -5948,6 +7040,18 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 
 
 	/**
+	 * A copy made by serialisation (deepClone()) is of the configuration, not of the connection,
+	 * so it starts with none of the connection's queues. They are transient (DEV-1310), and a
+	 * deserialised object runs no field initialisers.
+	 */
+	private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+		in.defaultReadObject();
+		mABQPacketByeArray = new ArrayBlockingQueue<RawBytePacketWithPCTimeStamp>(PACKET_QUEUE_CAPACITY);
+		mListofPCTimeStamps = new ArrayList<Long>();
+		mListofInstructions = new ArrayList<byte[]>();
+	}
+
+	/**
 	 * @return the mListofInstructions
 	 */
 	protected synchronized List<byte []> getListofInstructions() {
@@ -5956,6 +7060,46 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		}
 	}
 	
+	/** How long operationPrepare() waits for a command in flight: past its 2 s ACK timeout */
+	private static final long OPERATION_PREPARE_WAIT_MS = 3000;
+
+	/**
+	 * Waits until the instruction at the head of the list, if it has been sent and is waiting for its
+	 * reply, has been answered and retired, or until the timeout. Returns at once on the IOThread,
+	 * which is the thread that would retire it.
+	 */
+	private void waitForInstructionInFlight(long timeoutMs) {
+		byte[] inFlight;
+		synchronized(mListofInstructions){
+			inFlight = (!mTransactionCompleted && !mListofInstructions.isEmpty()) ? mListofInstructions.get(0) : null;
+		}
+		if(inFlight==null || Thread.currentThread()==mIOThread){
+			return;
+		}
+		long end = System.currentTimeMillis()+timeoutMs;
+		while(System.currentTimeMillis()<end){
+			synchronized(mListofInstructions){
+				boolean stillListed = false;
+				for(byte[] instruction:mListofInstructions){
+					if(instruction==inFlight){
+						stillListed = true;
+						break;
+					}
+				}
+				if(mTransactionCompleted && !stillListed){
+					return;
+				}
+			}
+			try {
+				Thread.sleep(10);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				return;
+			}
+		}
+		printLogDataForDebugging("operationPrepare: " + btCommandToString(inFlight[0]) + " was still in flight after " + timeoutMs + " ms; clearing it");
+	}
+
 	private synchronized void clearAllInstructions(){
 		synchronized(mListofInstructions){
 			getListofInstructions().clear();
@@ -5979,11 +7123,18 @@ public abstract class ShimmerBluetooth extends ShimmerObject implements Serializ
 		}
 	}
 	
+	/**
+	 * Called by the IO thread for the next instruction. It locks only the list:
+	 * everything else locks the device first and the list second, so taking the
+	 * device here, through the synchronized getListofInstructions(), deadlocked
+	 * the IO thread against the timers that queue and clear instructions
+	 * (DEV-1266).
+	 */
 	private byte[] getInstruction(){
 		synchronized(mListofInstructions){
 			if(!mListofInstructions.isEmpty()){
 				if(mListofInstructions.get(0)!=null) {
-					byte[] insBytes = (byte[]) getListofInstructions().get(0);
+					byte[] insBytes = (byte[]) mListofInstructions.get(0);
 					return insBytes;
 				} else{
 					return mListofInstructions.remove(0);

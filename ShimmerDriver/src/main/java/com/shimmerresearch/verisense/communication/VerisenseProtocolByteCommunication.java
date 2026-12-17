@@ -627,13 +627,67 @@ public class VerisenseProtocolByteCommunication implements Serializable{
 		readOperationalConfig();
 	}
 
-	/** 
-	 * send a write operational configuration command
-	 * @param txBuf  the operational configuration to be written
+	/**
+	 * send a write operational configuration command. Bluetooth is kept on for
+	 * firmware that loses USB with it off (DEV-1096): see
+	 * {@link #keepBluetoothOnIfFirmwareNeedsIt(byte[])}.
+	 * @param operationalConfig  the operational configuration to be written; not changed
 	 */
 	public void writeOperationalConfig(byte[] operationalConfig) throws ShimmerException {
-		writeMessageWithPayload(VERISENSE_PROPERTY.CONFIG_OPER.writeByte(), operationalConfig);
+		byte[] operationalConfigToWrite = keepBluetoothOnIfFirmwareNeedsIt(operationalConfig);
+		writeMessageWithPayload(VERISENSE_PROPERTY.CONFIG_OPER.writeByte(), operationalConfigToWrite);
 		waitForAck(VERISENSE_PROPERTY.CONFIG_OPER, TIMEOUT_MS.STANDARD, true);
+	}
+
+	/**
+	 * DEV-1096: on Verisense firmware before V2.01.003, BLUETOOTH_EN = 0 leaves the
+	 * sensor reachable over neither Bluetooth nor USB, and only SWD recovers it. So
+	 * every operational config write passes through here, and a config that turns
+	 * Bluetooth off is sent with Bluetooth on unless the sensor's production config
+	 * shows V2.01.003 or later
+	 * ({@link VerisenseDevice#enforceBluetoothOffFirmwareGuard(byte[], ShimmerVerObject)}).
+	 * <p>
+	 * The firmware version comes from this link's production config. If none has
+	 * been read yet, it is read first, and only for a write that would turn
+	 * Bluetooth off. {@link VerisenseDevice#connect} already reads it, so this
+	 * covers callers that write without connecting through VerisenseDevice. A read
+	 * that fails leaves the version unknown, and Bluetooth stays on.
+	 *
+	 * @param operationalConfig the operational config, from its 0x5A header; not changed
+	 * @return the bytes to send: operationalConfig itself, or a corrected copy
+	 */
+	protected byte[] keepBluetoothOnIfFirmwareNeedsIt(byte[] operationalConfig) {
+		if (!VerisenseDevice.isBluetoothDisabledInOpConfig(operationalConfig)) {
+			return operationalConfig;
+		}
+		if (latestProductionConfigPayload == null) {
+			try {
+				readProductionConfig();
+			} catch (ShimmerException e) {
+				System.out.println("Operational config write: production config read failed (" + e.getMessage() + "), firmware version unknown");
+			}
+		}
+		ShimmerVerObject svo = getFirmwareVersionFromProductionConfig();
+		byte[] corrected = operationalConfig.clone();
+		if (!VerisenseDevice.enforceBluetoothOffFirmwareGuard(corrected, svo)) {
+			return operationalConfig;
+		}
+		String firmware = svo == null ? "of unknown version"
+				: (svo.getFirmwareVersionMajor() + "." + svo.getFirmwareVersionMinor() + "." + svo.getFirmwareVersionInternal());
+		System.out.println("Operational config write: Bluetooth kept on, firmware " + firmware + " loses USB with it off (DEV-1096)");
+		return corrected;
+	}
+
+	/**
+	 * @return the firmware version in the production config last read over this
+	 *         link, or null if none has been read or it did not parse (an erased
+	 *         production config has no valid header)
+	 */
+	private ShimmerVerObject getFirmwareVersionFromProductionConfig() {
+		if (latestProductionConfigPayload == null || !latestProductionConfigPayload.isSuccess) {
+			return null;
+		}
+		return latestProductionConfigPayload.shimmerVerObject;
 	}
 	
 	public void writeDisconnectDeviceSide() throws ShimmerException {

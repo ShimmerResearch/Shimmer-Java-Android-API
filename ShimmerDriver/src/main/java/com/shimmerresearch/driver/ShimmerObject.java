@@ -36,6 +36,7 @@ import com.shimmerresearch.driver.calibration.CalibDetailsKinematic;
 import com.shimmerresearch.driver.calibration.UtilCalibration;
 import com.shimmerresearch.driver.calibration.CalibDetails.CALIB_READ_SOURCE;
 import com.shimmerresearch.driver.shimmer2r3.BluetoothModuleVersionDetails;
+import com.shimmerresearch.driver.shimmer2r3.ButtonLogMode;
 import com.shimmerresearch.driver.shimmer2r3.ConfigByteLayoutShimmer3;
 import com.shimmerresearch.driver.shimmerGq.ConfigByteLayoutShimmerGq802154;
 import com.shimmerresearch.driverUtilities.ChannelDetails;
@@ -95,6 +96,7 @@ import com.shimmerresearch.sensors.mpu9x50.SensorMPU9X50;
 import com.shimmerresearch.sensors.shimmer2.SensorMMA736x;
 import com.shimmerresearch.sensors.shimmer2.SensorShimmer2Gyro;
 import com.shimmerresearch.sensors.shimmer2.SensorShimmer2Mag;
+import com.shimmerresearch.sensors.soundlevel.SensorSoundLevel;
 import com.shimmerresearch.algorithms.orientation.GradDes3DOrientation;
 import com.shimmerresearch.algorithms.orientation.GradDes3DOrientation9DoF;
 import com.shimmerresearch.algorithms.orientation.Orientation3DObject;
@@ -460,6 +462,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	public static final byte GET_RWC_COMMAND                        = (byte) 0x91;
 	
 	public static final byte ROUTINE_COMMUNICATION					= (byte) 0xE0;
+	public static final byte NACK_COMMAND_PROCESSED           		= (byte) 0xFE;
 	public static final byte ACK_COMMAND_PROCESSED            		= (byte) 0xFF;
 	
 	public static final byte START_LOGGING_ONLY_COMMAND				= (byte) 0x92;
@@ -503,6 +506,15 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	public static final byte SET_TEST								= (byte) 0xA8;
 	
 	public static final byte SET_FEATURE							= (byte) 0xB7;
+	/** Event channel status (DEV-971): [0xB9] answered by [ACK][0xBA][status x 9] */
+	public static final byte GET_EVENT_CHANNEL_STATUS_COMMAND		= (byte) 0xB9;
+	public static final byte EVENT_CHANNEL_STATUS_RESPONSE			= (byte) 0xBA;
+	/** An event channel record, [0x8A][0xBB][len][record][CRC-16], sent only to a host that opted in (DEV-971) */
+	public static final byte EVENT_RECORD_RESPONSE					= (byte) 0xBB;
+
+	/** Shimmer3R audio (DEV-99): firmware without audio leaves it unanswered */
+	public static final byte GET_AUDIO_STATUS_COMMAND				= (byte) 0xBC;
+	public static final byte AUDIO_STATUS_RESPONSE					= (byte) 0xBD;
 	
 	public static final int MAX_NUMBER_OF_SIGNALS = 77;//50; //used to be 11 but now 13 because of the SR30 + 8 for 3d orientation
 	public static final int MAX_INQUIRY_PACKET_SIZE = 47;
@@ -574,6 +586,16 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	private boolean isOverrideShowErrorLedsSd = false;
 	private int mShowErrorLedsSd = 0;
 	private boolean mLowBattAutoStop = false;
+	private int mAudioMode = Configuration.Shimmer3.AUDIO_MODE_OFF;
+	/** Only internal apps may switch raw audio on; any other app writes it off. */
+	private static boolean sIsRawAudioAllowed = false;
+
+	/** Configuration byte 232 as read from the Shimmer or set by the host (DEV-971), see {@link ButtonLogMode} */
+	private int mButtonLogMode = 0;
+	/** Whether mButtonLogMode is the Shimmer's own: read from it, or set by the host */
+	private boolean mIsButtonLogModeKnown = false;
+	/** The Shimmer's answer to the event channel probe (SET_FEATURE): null until it has answered */
+	private Boolean mIsEventChannelSupported = null;
 
 	protected int mTrialId = 0;
 	protected int mTrialNumberOfShimmers = 0;
@@ -1139,8 +1161,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 //					}	
 				}
 			}
-			if (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.ACCEL_ALT) > 0) 
-				|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.ACCEL_MPU) > 0)) {
+			// The Shimmer3R's ADXL371. A Shimmer3's sensor on these bits is decoded below (DEV-1451).
+			if (isShimmerGen3R() && (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.ACCEL_ALT) > 0)
+				|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.ACCEL_MPU) > 0))) {
 				int iAccelX=getSignalIndex(Shimmer3.ObjectClusterSensorName.ACCEL_HIGHG_X); //find index
 				int iAccelY=getSignalIndex(Shimmer3.ObjectClusterSensorName.ACCEL_HIGHG_Y); //find index
 				int iAccelZ=getSignalIndex(Shimmer3.ObjectClusterSensorName.ACCEL_HIGHG_Z); //find index
@@ -1181,8 +1204,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					accelerometer.z=altAccelCalibratedData[2];
 				}
 			}
-			if (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.MAG_ALT) > 0) 
-				|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.MAG_MPU) > 0)) {
+			// The Shimmer3R's LIS3MDL. A Shimmer3's sensor on these bits is decoded below (DEV-1451).
+			if (isShimmerGen3R() && (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.MAG_ALT) > 0)
+				|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.MAG_MPU) > 0))) {
 				int iMagX=getSignalIndex(Shimmer3.ObjectClusterSensorName.ALT_MAG_X);
 				int iMagY=getSignalIndex(Shimmer3.ObjectClusterSensorName.ALT_MAG_Y);
 				int iMagZ=getSignalIndex(Shimmer3.ObjectClusterSensorName.ALT_MAG_Z);
@@ -1219,7 +1243,26 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					calibratedDataUnits[iMagZ]=CHANNEL_UNITS.MAG_CAL_UNIT;
 				}
 			}
-			if (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.GYRO) > 0) 
+			if (getHardwareVersion()==HW_ID.SHIMMER_3) {
+				// DEV-1451: a Shimmer3's alternative accel (the MPU9x50/ICM-20948 accel) and alternative
+				// mag (its AK8975/AK8963/AK09916), wherever the channel list puts them, from Bluetooth
+				// or an SD file. Uncalibrated only: the driver holds no Shimmer3 calibration for them.
+				for (String signalName : new String[] {
+						Shimmer3.ObjectClusterSensorName.ACCEL_MPU_X,
+						Shimmer3.ObjectClusterSensorName.ACCEL_MPU_Y,
+						Shimmer3.ObjectClusterSensorName.ACCEL_MPU_Z,
+						Shimmer3.ObjectClusterSensorName.MAG_MPU_X,
+						Shimmer3.ObjectClusterSensorName.MAG_MPU_Y,
+						Shimmer3.ObjectClusterSensorName.MAG_MPU_Z}) {
+					int iSignal = getSignalIndex(signalName);
+					if (iSignal >= 0) {
+						objectCluster.addDataToMap(signalName, CHANNEL_TYPE.UNCAL.toString(), CHANNEL_UNITS.NO_UNITS, (double)newPacketInt[iSignal]);
+						uncalibratedData[iSignal] = (double)newPacketInt[iSignal];
+						uncalibratedDataUnits[iSignal] = CHANNEL_UNITS.NO_UNITS;
+					}
+				}
+			}
+			if (((fwType == COMMUNICATION_TYPE.BLUETOOTH) && (mEnabledSensors & BTStream.GYRO) > 0)
 					|| ((fwType == COMMUNICATION_TYPE.SD) && (mEnabledSensors & SDLogHeader.GYRO) > 0)
 					) {
 				int iGyroX=getSignalIndex(Shimmer3.ObjectClusterSensorName.GYRO_X);
@@ -2378,6 +2421,23 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 				calibratedDataUnits[sigIndex]=CHANNEL_UNITS.BEATS_PER_MINUTE;
 			}
 
+			// Sound level (DEV-1413, Shimmer3R). Enabled through configuration
+			// byte 233 bit 4 rather than a sensor bitmap bit, so it is decoded
+			// whenever the channel list carries it. 0x8000 (no level) is NaN.
+			int iSoundLevel = getSignalIndex(SensorSoundLevel.ObjectClusterSensorName.SOUND_LEVEL);
+			if (iSoundLevel!=-1){
+				double soundLevelRaw = (double)newPacketInt[iSoundLevel];
+				objectCluster.addDataToMap(SensorSoundLevel.ObjectClusterSensorName.SOUND_LEVEL,CHANNEL_TYPE.UNCAL.toString(),CHANNEL_UNITS.NO_UNITS,soundLevelRaw);
+				uncalibratedData[iSoundLevel]=soundLevelRaw;
+				uncalibratedDataUnits[iSoundLevel]=CHANNEL_UNITS.NO_UNITS;
+				if (mEnableCalibration){
+					double soundLevelDbA = SensorSoundLevel.calibrateSoundLevel(soundLevelRaw);
+					objectCluster.addDataToMap(SensorSoundLevel.ObjectClusterSensorName.SOUND_LEVEL,CHANNEL_TYPE.CAL.toString(),CHANNEL_UNITS.DECIBELS_A,soundLevelDbA);
+					calibratedData[iSoundLevel]=soundLevelDbA;
+					calibratedDataUnits[iSoundLevel]=CHANNEL_UNITS.DECIBELS_A;
+				}
+			}
+
 			//Additional Channels Offset
 			int additionalChannelsOffset = calibratedData.length-numAdditionalChannels; 
 			if(fwType == COMMUNICATION_TYPE.BLUETOOTH) {
@@ -3448,11 +3508,26 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
 				}
+				// DEV-1451: on a Shimmer3 these are the MPU9x50/ICM-20948 accel (big-endian, from
+				// ACCEL_XOUT_H) and, at 0x17-0x19, its magnetometer (little-endian, from HXL), 6 bytes
+				// each. The names and types are the ones ShimmerSDLog gives them in a Shimmer3 SD file.
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ACCEL_MPU_X;
+					signalDataTypeArray[i+1] = "i16r";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
+				}
 			}
 			else if ((byte)signalId[i-iTS]==(byte)0x15){
 				if (getHardwareVersion()==HW_ID.SHIMMER_3R){
 					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ACCEL_HIGHG_Y;
 					signalDataTypeArray[i+1] = "i12*>";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
+				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ACCEL_MPU_Y;
+					signalDataTypeArray[i+1] = "i16r";
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
 				}
@@ -3464,10 +3539,22 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
 				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ACCEL_MPU_Z;
+					signalDataTypeArray[i+1] = "i16r";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_ACCEL;
+				}
 			}
 			else if ((byte)signalId[i-iTS]==(byte)0x17){
 				if (getHardwareVersion()==HW_ID.SHIMMER_3R){
 					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ALT_MAG_X;
+					signalDataTypeArray[i+1] = "i16";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
+				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.MAG_MPU_X;
 					signalDataTypeArray[i+1] = "i16";
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
@@ -3480,10 +3567,22 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
 				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.MAG_MPU_Y;
+					signalDataTypeArray[i+1] = "i16";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
+				}
 			}
 			else if ((byte)signalId[i-iTS]==(byte)0x19){
 				if (getHardwareVersion()==HW_ID.SHIMMER_3R){
 					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.ALT_MAG_Z;
+					signalDataTypeArray[i+1] = "i16";
+					packetSize=packetSize+2;
+					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
+				}
+				else if (getHardwareVersion()==HW_ID.SHIMMER_3){
+					signalNameArray[i+1]=Shimmer3.ObjectClusterSensorName.MAG_MPU_Z;
 					signalDataTypeArray[i+1] = "i16";
 					packetSize=packetSize+2;
 					enabledSensors |= Configuration.Shimmer3.SensorBitmap.SENSOR_ALT_MAG;
@@ -3630,6 +3729,14 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					packetSize=packetSize+2;
 					enabledSensors |= SENSOR_BRIDGE_AMP;
 				} 
+			}
+			else if ((byte)signalId[i-iTS]==SensorSoundLevel.CHANNEL_ID && getHardwareVersion()==HW_ID.SHIMMER_3R){
+				// Sound level (DEV-1413): a signed 16-bit little-endian count of
+				// 0.01 dB(A). A Shimmer3 never sends 0x38 and keeps the unknown
+				// channel handling below.
+				signalNameArray[i+1]=SensorSoundLevel.ObjectClusterSensorName.SOUND_LEVEL;
+				signalDataTypeArray[i+1] = "i16";
+				packetSize=packetSize+2;
 			}
 			else{
 				signalNameArray[i+1]=Byte.toString(signalId[i-iTS]);
@@ -4977,6 +5084,10 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			setButtonStart(true);
 			setShowErrorLedsRtc(true);
 			setShowErrorLedsSd(true);
+			// Byte 232's own default, legacy. Whether it is the Shimmer's is
+			// left as it was: a default the Shimmer was never read for is not
+			// written to it over Bluetooth.
+			mButtonLogMode = 0;
 			
 			setBluetoothBaudRate(9); //460800
 
@@ -4989,6 +5100,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			setSingleTouch(false);
 			setTCXO(false);
 			setLowBattAutoStop(false);
+			setAudioMode(Configuration.Shimmer3.AUDIO_MODE_OFF);
 			
 			setPacketSize(0);
 			mConfigByte0=0;
@@ -5159,6 +5271,13 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 				if(isVerCompatibleWithAnyOf(Configuration.Shimmer3.configOptionLowPowerAutoStop.mListOfCompatibleVersionInfo)) {
 					setLowBattAutoStop((configBytes[configByteLayoutCast.idxSDExperimentConfig1] >> configByteLayoutCast.bitShiftLowBattStop) & configByteLayoutCast.maskLowBattStop);
+				}
+
+				// Kept as read, 0xFF included, so that a full configuration
+				// write gives the Shimmer back its own byte
+				if(configByteLayoutCast.idxButtonLogMode>0 && configBytes.length>configByteLayoutCast.idxButtonLogMode) {
+					mButtonLogMode = configBytes[configByteLayoutCast.idxButtonLogMode] & 0xFF;
+					mIsButtonLogModeKnown = true;
 				}
 					
 				byte[] macIdBytes = new byte[configByteLayoutCast.lengthMacIdBytes];
@@ -5375,6 +5494,15 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 					mConfigBytes[configByteLayoutCast.idxSDMyTrialID] = (byte) (mTrialId & 0xFF);
 		
 					mConfigBytes[configByteLayoutCast.idxSDNumOfShimmers] = (byte) (mTrialNumberOfShimmers & 0xFF);
+				}
+
+				// Byte 232 (DEV-971). The image starts from zeros, so without
+				// this a full write turned the button mode back to legacy. The
+				// rules go first: they hold userButtonEnable and singleTouchStart,
+				// packed into bytes 217 and 218 below, as the firmware will.
+				if(configByteLayoutCast.idxButtonLogMode>0) {
+					applyButtonLogModeRules();
+					mConfigBytes[configByteLayoutCast.idxButtonLogMode] = (byte) getButtonLogModeToWrite();
 				}
 				
 				if(getFirmwareIdentifier()==FW_ID.SDLOG || getFirmwareIdentifier()==FW_ID.LOGANDSTREAM || getFirmwareIdentifier()==FW_ID.STROKARE) {
@@ -5605,6 +5733,10 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			
 			mSensorLIS2MDL = new SensorLIS2MDL(this);
 			addSensorClass(mSensorLIS2MDL);
+
+			// Every Shimmer3R has the microphone; whether its firmware has the
+			// channel is learnt from configuration byte 233 (DEV-1413)
+			addSensorClass(new SensorSoundLevel(this));
 		}
 	}
 
@@ -5856,6 +5988,11 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 //		}
 		else if(sensorId == Configuration.Shimmer3.SENSOR_ID.HOST_SHIMMER_STREAMING_PROPERTIES){
 			mSensorMap.get(sensorId).setIsEnabled(true);
+			return true;
+		}
+		// The sound level (DEV-1413) has no sensor bitmap bit, so the bitmap
+		// would always turn it off: its state comes from configuration byte 233
+		else if(sensorId == Configuration.Shimmer3.SENSOR_ID.SHIMMER_SOUND_LEVEL){
 			return true;
 		}
 		return false;
@@ -6205,6 +6342,34 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 	private boolean isLowBattAutoStop() {
 		return mLowBattAutoStop;
+	}
+
+	public void setAudioMode(int audioMode) {
+		mAudioMode = audioMode;
+	}
+
+	public int getAudioMode() {
+		return mAudioMode;
+	}
+
+	public static boolean isRawAudioMode(int audioMode) {
+		return audioMode == Configuration.Shimmer3.AUDIO_MODE_FINGERPRINT_AND_RAW || audioMode == Configuration.Shimmer3.AUDIO_MODE_RAW;
+	}
+
+	/** What a config write saves: a raw audio mode drops to Fingerprint only or Off unless raw audio is allowed. */
+	public int getAudioModeToWrite() {
+		if (sIsRawAudioAllowed || !isRawAudioMode(mAudioMode)) {
+			return mAudioMode;
+		}
+		return mAudioMode == Configuration.Shimmer3.AUDIO_MODE_FINGERPRINT_AND_RAW ? Configuration.Shimmer3.AUDIO_MODE_FINGERPRINT : Configuration.Shimmer3.AUDIO_MODE_OFF;
+	}
+
+	public static void setRawAudioAllowed(boolean isAllowed) {
+		sIsRawAudioAllowed = isAllowed;
+	}
+
+	public static boolean isRawAudioAllowed() {
+		return sIsRawAudioAllowed;
 	}
 
 	/**
@@ -6615,6 +6780,163 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 	 */
 	public void setButtonStart(int state) {
 		this.mButtonStart = state;
+	}
+
+	/**
+	 * Configuration byte 232 (DEV-971) as the driver holds it: as read from the
+	 * Shimmer, 0xFF included, or as set. {@link #getButtonLogModeCorrected()}
+	 * is what the firmware acts on.
+	 */
+	public int getButtonLogMode() {
+		return mButtonLogMode;
+	}
+
+	/**
+	 * Sets configuration byte 232 (DEV-971) whole. The firmware corrects a
+	 * value it cannot act on to 0 (see {@link ButtonLogMode#correct(int)}).
+	 * Like the field setters, it holds userButtonEnable and singleTouchStart
+	 * as that firmware will ({@link #applyButtonLogModeRules()}).
+	 */
+	public void setButtonLogMode(int value) {
+		mButtonLogMode = value & 0xFF;
+		mIsButtonLogModeKnown = true;
+		applyButtonLogModeRules();
+	}
+
+	/**
+	 * Sets the three fields of configuration byte 232 (DEV-971) at once.
+	 *
+	 * @param buttonMode one of ButtonLogMode.BUTTON_MODE_*
+	 * @param logTriggers one of ButtonLogMode.LOG_TRIGGERS_*, read only when buttonMode is not legacy
+	 * @param ttlInputEnabled whether the TTL input's edges are recorded
+	 */
+	public void setButtonLogMode(int buttonMode, int logTriggers, boolean ttlInputEnabled) {
+		setButtonLogMode(ButtonLogMode.compose(0, buttonMode, logTriggers, ttlInputEnabled));
+	}
+
+	/** What the user button does: one of ButtonLogMode.BUTTON_MODE_*, as the firmware will act on it */
+	public int getButtonMode() {
+		return getButtonLogModeCorrected() & ButtonLogMode.MASK_BUTTON_MODE;
+	}
+
+	/**
+	 * Sets what the user button does (byte 232 bits 0-2). The other two fields
+	 * keep the values last set, so they can be set in any order. Not
+	 * BUTTON_MODE_LEGACY, it holds userButtonEnable at the mode's nearest
+	 * equivalent and clears singleTouchStart where no press can start logging,
+	 * as the firmware does.
+	 *
+	 * @param buttonMode one of ButtonLogMode.BUTTON_MODE_*
+	 */
+	public void setButtonMode(int buttonMode) {
+		setButtonLogMode(ButtonLogMode.compose(mButtonLogMode, buttonMode, ButtonLogMode.getRawLogTriggers(mButtonLogMode), ButtonLogMode.isRawTtlInputEnabled(mButtonLogMode)));
+	}
+
+	/**
+	 * What else starts SD logging: one of ButtonLogMode.LOG_TRIGGERS_*, as the
+	 * firmware will act on it. Always LOG_TRIGGERS_HOST while the button mode
+	 * is legacy, which does not read them.
+	 */
+	public int getLogTriggers() {
+		return (getButtonLogModeCorrected() & ButtonLogMode.MASK_LOG_TRIGGERS) >> ButtonLogMode.BIT_SHIFT_LOG_TRIGGERS;
+	}
+
+	/**
+	 * Sets what else starts SD logging (byte 232 bits 3-4). Read only when the
+	 * button mode is not legacy, but kept for when it is set.
+	 *
+	 * @param logTriggers one of ButtonLogMode.LOG_TRIGGERS_*
+	 */
+	public void setLogTriggers(int logTriggers) {
+		setButtonLogMode(ButtonLogMode.compose(mButtonLogMode, ButtonLogMode.getRawButtonMode(mButtonLogMode), logTriggers, ButtonLogMode.isRawTtlInputEnabled(mButtonLogMode)));
+	}
+
+	/** Whether the TTL input's edges are recorded, as the firmware will act on it */
+	public boolean isTtlInputEnabled() {
+		return (getButtonLogModeCorrected() & ButtonLogMode.MASK_TTL_INPUT)!=0;
+	}
+
+	/** Sets whether the TTL input's edges are recorded (byte 232 bit 5), whatever the button mode */
+	public void setTtlInputEnabled(boolean ttlInputEnabled) {
+		setButtonLogMode(ButtonLogMode.compose(mButtonLogMode, ButtonLogMode.getRawButtonMode(mButtonLogMode), ButtonLogMode.getRawLogTriggers(mButtonLogMode), ttlInputEnabled));
+	}
+
+	/**
+	 * Whether the driver has the Shimmer's own byte 232: read from it, or set
+	 * here. When it has neither, a full configuration write over Bluetooth
+	 * leaves the Shimmer's byte as it is.
+	 */
+	public boolean isButtonLogModeKnown() {
+		return mIsButtonLogModeKnown;
+	}
+
+	/**
+	 * Whether the driver has the Shimmer3R's own byte 233, the microphone's
+	 * configuration ({@link SensorSoundLevel#isAudioConfigKnown(ShimmerDevice)}).
+	 * True where there is no such byte.
+	 */
+	public boolean isAudioConfigKnown() {
+		AbstractSensor abstractSensor = getSensorClass(AbstractSensor.SENSORS.SOUND_LEVEL);
+		return !(abstractSensor instanceof SensorSoundLevel) || ((SensorSoundLevel) abstractSensor).isAudioConfigKnown(this);
+	}
+
+	/**
+	 * Whether byte 232 can be taken at its word: the Shimmer answered the event
+	 * channel probe, or the byte holds a value the firmware keeps. Firmware
+	 * without the byte leaves it 0xFF, which is not one, and the dock cannot
+	 * probe.
+	 */
+	public boolean isButtonLogModeMeaningful() {
+		return (mIsEventChannelSupported!=null && mIsEventChannelSupported) || ButtonLogMode.isValid(mButtonLogMode);
+	}
+
+	/**
+	 * Byte 232 as this Shimmer's firmware will act on it, corrected for its
+	 * board; 0, legacy, where the byte cannot be taken at its word
+	 * ({@link #isButtonLogModeMeaningful()}).
+	 */
+	public int getButtonLogModeCorrected() {
+		if(!isButtonLogModeMeaningful()) {
+			return 0;
+		}
+		return ButtonLogMode.correctForBoard(mButtonLogMode, getHardwareVersion(), getExpansionBoardDetails());
+	}
+
+	/** The byte a full configuration write puts at 232: corrected where meaningful, otherwise as read */
+	protected int getButtonLogModeToWrite() {
+		return isButtonLogModeMeaningful() ? getButtonLogModeCorrected() : mButtonLogMode;
+	}
+
+	/**
+	 * On firmware that has byte 232, does what it does when it takes a
+	 * configuration (ShimConfig_checkAndCorrectConfig): holds userButtonEnable
+	 * (byte 217 bit 5) at the button mode's nearest equivalent, which the legacy
+	 * mode leaves as it is, and clears singleTouchStart (byte 218 bit 7). That
+	 * firmware is LogAndStream from the release that brought SET_FEATURE, none
+	 * of it built with single touch (IS_SUPPORTED_SINGLE_TOUCH is 0 in
+	 * log-and-stream-common), so it clears the bit whatever byte 232 holds.
+	 * Other firmware changes neither here.
+	 */
+	protected void applyButtonLogModeRules() {
+		if(!mShimmerVerObject.isSupportedSetFeature()) {
+			return;
+		}
+		setSingleTouch(false);
+		setButtonStart(ButtonLogMode.getNearestUserButtonEnable(getButtonLogModeCorrected(), isButtonStart()));
+	}
+
+	/**
+	 * The Shimmer's answer to the event channel probe (DEV-971): true if it
+	 * ACKed SET_FEATURE's FEATURE_EVENT_STREAM, false if it NACKed it or its
+	 * firmware is older than SET_FEATURE, null until asked. Not version-based:
+	 * the event channel's builds report the release before them.
+	 */
+	public Boolean isEventChannelSupported() {
+		return mIsEventChannelSupported;
+	}
+
+	protected void setEventChannelSupported(Boolean isEventChannelSupported) {
+		mIsEventChannelSupported = isEventChannelSupported;
 	}
 	
 	protected void setDisableBluetooth(int state) {
@@ -8500,6 +8822,8 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 	public void parseCalibParamFromPacketAccelAnalog(byte[] bufferCalibrationParameters, CALIB_READ_SOURCE calibReadSource) {
 		getCurrentCalibDetailsAccelLn().parseCalParamByteArray(bufferCalibrationParameters, calibReadSource);
+		// DEV-1525: the per-sensor GET, the all-calibration reply and the SD header all arrive here
+		warnIfLnAccelCalibrationStaleDefault();
 //		if(USE_KIONIX_SENSOR_CLASS){
 //			if(isShimmerGen2()){
 //				mSensorMMA736x.parseCalParamByteArray(bufferCalibrationParameters, calibReadSource);
@@ -8509,6 +8833,51 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 //		} else {
 //			mCurrentCalibDetailsAccelLn.parseCalParamByteArray(bufferCalibrationParameters, calibReadSource);
 //		}
+	}
+
+	/** DEV-1525: whether this connection, or this SD file, has already warned of the stale LN accel record. */
+	private transient boolean mStaleLnAccelWarned = false;
+
+	/**
+	 * True when this Shimmer3's low-noise accel calibration, read from the unit
+	 * over Bluetooth, from its InfoMem or from an SD header, is the pre-2025
+	 * KXTC9-2050 default record: offset 2253 and sensitivity 92, which reads
+	 * about 17 % high (DEV-1525; the rule was agreed on DEV-1521). The record
+	 * stays in force, so output is unchanged.
+	 *
+	 * @see SensorKionixAccel#isLnAccelCalibrationStaleDefault()
+	 */
+	public boolean isLnAccelCalibrationStaleDefault() {
+		if(getHardwareVersion()!=HW_ID.SHIMMER_3 || mSensorKionixAccel==null) {
+			return false;
+		}
+		return mSensorKionixAccel.isLnAccelCalibrationStaleDefault();
+	}
+
+	/**
+	 * Says so, once per connection or SD file, when the low-noise accel
+	 * calibration is the stale default record (DEV-1525): to the console, and
+	 * through {@link #onLnAccelCalibrationStaleDefault()}.
+	 *
+	 * @return true if it warned now
+	 */
+	public boolean warnIfLnAccelCalibrationStaleDefault() {
+		if(mStaleLnAccelWarned || !isLnAccelCalibrationStaleDefault()) {
+			return false;
+		}
+		mStaleLnAccelWarned = true;
+		consolePrintLn(SensorKionixAccel.STALE_LN_ACCEL_DEFAULT_WARNING);
+		onLnAccelCalibrationStaleDefault();
+		return true;
+	}
+
+	/** Called once per connection or SD file when the stale LN accel record is found. Nothing here; ShimmerBluetooth tells the app. */
+	protected void onLnAccelCalibrationStaleDefault() {
+	}
+
+	/** A new connection starts with nothing read from the unit, and may warn again. */
+	protected void resetLnAccelCalibrationStaleDefaultWarning() {
+		mStaleLnAccelWarned = false;
 	}
 
 	// ----------- KionixKXRB52042 - Analog Accelerometer end -----------------------------------
@@ -9716,6 +10085,15 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 			case(Configuration.Shimmer3.GuiLabelConfig.EXPERIMENT_SYNC_WHEN_LOGGING):
 				returnValue = isSyncWhenLogging();
 	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.BUTTON_MODE):
+				returnValue = getButtonMode();
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.LOG_TRIGGERS):
+				returnValue = getLogTriggers();
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.TTL_INPUT):
+				returnValue = isTtlInputEnabled();
+	        	break;
 			
 			case(Configuration.Shimmer3.GuiLabelConfig.KINEMATIC_LPM): 
 				if(isLSM303DigitalAccelLPM()&&checkLowPowerGyro()&&checkLowPowerMag()) {
@@ -9734,6 +10112,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 			case(Configuration.Shimmer3.GuiLabelConfig.LOW_POWER_AUTOSTOP):
 				returnValue = isLowBattAutoStop();
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.AUDIO_MODE):
+				returnValue = getAudioMode();
 	        	break;
 
 			case(Configuration.Shimmer3.GuiLabelConfig.BLUETOOTH_BAUD_RATE):
@@ -9886,6 +10267,15 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 				setDisableBluetooth(!(boolean)valueToSet);
 				setSyncWhenLogging((boolean)valueToSet);
 	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.BUTTON_MODE):
+				setButtonMode((int)valueToSet);
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.LOG_TRIGGERS):
+				setLogTriggers((int)valueToSet);
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.TTL_INPUT):
+				setTtlInputEnabled((boolean)valueToSet);
+	        	break;
 
 			case(Configuration.Shimmer3.GuiLabelConfig.KINEMATIC_LPM):
 				setLowPowerAccelWR((boolean)valueToSet); 
@@ -9902,6 +10292,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 
 			case(Configuration.Shimmer3.GuiLabelConfig.LOW_POWER_AUTOSTOP):
             	setLowBattAutoStop((boolean)valueToSet);
+	        	break;
+			case(Configuration.Shimmer3.GuiLabelConfig.AUDIO_MODE):
+            	setAudioMode(isVerCompatibleWithAnyOf(Configuration.Shimmer3.configOptionAudioMode.mListOfCompatibleVersionInfo) ? (int)valueToSet : Configuration.Shimmer3.AUDIO_MODE_OFF);
 	        	break;
 
 			case(Configuration.Shimmer3.GuiLabelConfig.BLUETOOTH_BAUD_RATE):
@@ -10151,6 +10544,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		configMapForDb.put(DatabaseConfigHandleShimmerObject.TRIAL_DURATION_MAXIMUM, (double) getTrialDurationMaximumInSecs());
 
 		configMapForDb.put(ShimmerDevice.DatabaseConfigHandle.LOW_POWER_AUTOSTOP, (double) (isLowBattAutoStop()? 1:0));
+		configMapForDb.put(ShimmerDevice.DatabaseConfigHandle.AUDIO_MODE, (double) getAudioMode());
 
 		//Now handled in the algorithm class in super
 		/**
@@ -10199,6 +10593,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		}
 		if(mapOfConfigPerShimmer.containsKey(DatabaseConfigHandle.LOW_POWER_AUTOSTOP)){
 			setLowBattAutoStop(((Double) mapOfConfigPerShimmer.get(DatabaseConfigHandle.LOW_POWER_AUTOSTOP))>0? true:false);
+		}
+		if(mapOfConfigPerShimmer.containsKey(DatabaseConfigHandle.AUDIO_MODE)){
+			setAudioMode(((Double) mapOfConfigPerShimmer.get(DatabaseConfigHandle.AUDIO_MODE)).intValue());
 		}
 		
 		//EXG Configuration
