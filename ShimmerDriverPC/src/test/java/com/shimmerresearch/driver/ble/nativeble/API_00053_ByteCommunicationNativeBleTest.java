@@ -198,6 +198,7 @@ public class API_00053_ByteCommunicationNativeBleTest {
 	private static final int SETTLE_MS = 400;
 	private static final byte START_STREAMING = 0x07;
 	private static final byte START_SDBT = 0x70;
+	private static final byte START_LOGGING_ONLY = (byte) 0x92;
 
 	private long timedWrite(byte... data) throws Exception {
 		long start = System.nanoTime();
@@ -222,6 +223,17 @@ public class API_00053_ByteCommunicationNativeBleTest {
 		timedWrite((byte) 0x01);
 		long held = timedWrite(START_SDBT);
 		assertTrue("held " + held + " ms", held >= SETTLE_MS - 50);
+	}
+
+	/** A logging start made just before macOS's read hangs the link as a stream start does */
+	@Test
+	public void aLoggingStartIsHeldToo() throws Exception {
+		mTransport.setStreamStartSettleMs(SETTLE_MS);
+		mTransport.openPort();
+		timedWrite((byte) 0x01);
+		long held = timedWrite(START_LOGGING_ONLY);
+		assertTrue("held " + held + " ms", held >= SETTLE_MS - 50);
+		assertArrayEquals(new byte[] { START_LOGGING_ONLY }, mRadio.written.get(1));
 	}
 
 	@Test
