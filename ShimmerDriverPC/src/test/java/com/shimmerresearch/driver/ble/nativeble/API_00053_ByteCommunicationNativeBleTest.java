@@ -239,7 +239,7 @@ public class API_00053_ByteCommunicationNativeBleTest {
 		assertTrue("held " + held + " ms", held >= SETTLE_MS - 50);
 	}
 
-	/** A logging start made just before macOS's read hangs the link as a stream start does */
+	/** A logging start is held as a stream start is: one was once seen to hang the link the same way */
 	@Test
 	public void aShimmer3rsFirstLoggingStartWaitsToo() throws Exception {
 		mTransport.setStreamStartSettleMs(SETTLE_MS);
