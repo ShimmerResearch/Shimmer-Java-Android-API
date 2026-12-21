@@ -39,9 +39,11 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	 * <p>
 	 * Some seconds after each connection, macOS reads the device's GAP Device Name by itself. While
 	 * streaming at 256 Hz, the Shimmer3R leaves that read unanswered about half the time; macOS then
-	 * holds every later write, the stop included, and drops the link 30 s later. A logging start
-	 * made just before the read hangs the link the same way. An idle device answers the read every
-	 * time, and macOS reads once per link: seen over one link of nearly 7 minutes. PacketLogger
+	 * holds every later write, the stop included, and drops the link 30 s later. A logging start was
+	 * once seen to hang the link the same way, during SD tests; made straight after the connection,
+	 * as Consensys does, it has not (6 of 6, on released and test firmware), but it is held too, for
+	 * the cost of one wait. An idle device answers the read every time, and macOS reads once per
+	 * link: seen over one link of nearly 7 minutes. PacketLogger
 	 * captures (DEV-1622) show macOS sending the read once the app has written nothing for about
 	 * 1.1 s, on a tick about 1.05 s apart: always 1.10-2.06 s after the last write of the handshake.
 	 * So once the link has gone this long without a write, the read has been sent and answered
