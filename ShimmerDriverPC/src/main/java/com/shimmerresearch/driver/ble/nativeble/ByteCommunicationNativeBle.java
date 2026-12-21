@@ -33,12 +33,17 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	private static final int INITIAL_BUFFER_SIZE = 4096;
 
 	/**
-	 * TEMPORARY, until DEV-1622 is fixed in the Shimmer3R firmware: on macOS, how long the link must
-	 * have carried no writes before a stream may start.
+	 * On macOS, how long the link must have carried no writes before a command that makes the device
+	 * busy may go: a stream start, or a logging start (DEV-1622). Needed until the Shimmer3R's
+	 * Bluetooth module answers a read while it is busy; no firmware change is planned for it.
 	 * <p>
 	 * Some seconds after each connection, macOS reads the device's GAP Device Name by itself. While
 	 * streaming at 256 Hz, the Shimmer3R leaves that read unanswered about half the time; macOS then
-	 * holds every later write, the stop included, and drops the link 30 s later. PacketLogger
+	 * holds every later write, the stop included, and drops the link 30 s later. A logging start was
+	 * once seen to hang the link the same way, during SD tests; made straight after the connection,
+	 * as Consensys does, it has not (6 of 6, on released and test firmware), but it is held too, for
+	 * the cost of one wait. An idle device answers the read every time, and macOS reads once per
+	 * link: seen over one link of nearly 7 minutes. PacketLogger
 	 * captures (DEV-1622) show macOS sending the read once the app has written nothing for about
 	 * 1.1 s, on a tick about 1.05 s apart: always 1.10-2.06 s after the last write of the handshake.
 	 * So once the link has gone this long without a write, the read has been sent and answered
@@ -46,6 +51,14 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	 * <p>
 	 * The driver starts its ACK timer (5 s when not streaming) before it writes, so this wait,
 	 * never longer than this value, leaves the ACK enough time.
+	 * <p>
+	 * The cases match shimmer-host-core's rule for the same fault: a Shimmer3R's start waits for
+	 * the quiet spell, nothing waits once the link has had one, a Shimmer3 never waits (its module
+	 * answers the read), and a start held when the link drops is never written. One difference is
+	 * deliberate: host-core holds the link's first command, whatever it is, because its protocol
+	 * layer knows when the handshake ends; this transport sees only bytes, so it holds the commands
+	 * that make the device busy instead. Any other command goes at once and restarts the quiet
+	 * count, so a later start still waits for a quiet spell, and the device is idle when macOS reads.
 	 */
 	static final int MACOS_STREAM_START_SETTLE_MS = 2500;
 	private static final boolean IS_MACOS = System.getProperty("os.name", "").toLowerCase().startsWith("mac");
@@ -57,6 +70,8 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	private final UtilShimmer mUtil = new UtilShimmer(getClass().getSimpleName(), true);
 
 	private BleCentral mCentral;
+	/** The profile the device's name selected, set by {@link #openPort()}. */
+	private volatile BleUartProfile mProfile;
 	private volatile long mHandle = 0;
 	private volatile boolean mIsOpened = false;
 	/** Set when the link drops while open; reads, writes and byte counts then fail. */
@@ -123,6 +138,7 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		clearBuffer();
 		mLinkLostReason = null;
 		try {
+			mProfile = profile;
 			mCentral = mCentralToUse!=null ? mCentralToUse : BleCentral.getDefault();
 			mHandle = mCentral.connect(mDeviceId, profile, CONNECT_TIMEOUT_MS, new LinkListener());
 			synchronized (mWriteLock) {
@@ -230,8 +246,14 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		if (handle == 0 || mCentral == null) {
 			throw new SerialPortException(mDeviceName, "writeBytes()", "port not opened");
 		}
-		if (isStreamStart(buffer)) {
+		if (mProfile == BleUartProfile.SHIMMER3R && makesTheDeviceBusy(buffer)) {
 			waitForMacOsNameRead();
+			// The link may have dropped, or the port closed, while the start was held: write nothing.
+			throwIfLinkLost("writeBytes()");
+			handle = mHandle;
+			if (handle == 0) {
+				throw new SerialPortException(mDeviceName, "writeBytes()", "port closed while the start was held");
+			}
 		}
 		try {
 			send(handle, buffer);
@@ -257,16 +279,18 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		}
 	}
 
-	private static boolean isStreamStart(byte[] buffer) {
+	/** A stream start (alone, or with logging) or a logging start: the commands after which the device is busy. */
+	private static boolean makesTheDeviceBusy(byte[] buffer) {
 		return buffer.length > 0
-				&& (buffer[0] == ShimmerObject.START_STREAMING_COMMAND || buffer[0] == ShimmerObject.START_SDBT_COMMAND);
+				&& (buffer[0] == ShimmerObject.START_STREAMING_COMMAND || buffer[0] == ShimmerObject.START_SDBT_COMMAND
+						|| buffer[0] == ShimmerObject.START_LOGGING_ONLY_COMMAND);
 	}
 
 	/**
-	 * TEMPORARY (DEV-1622): on macOS, holds a stream start until the link has gone
+	 * On macOS (DEV-1622), holds a Shimmer3R's stream or logging start until the link has gone
 	 * {@link #MACOS_STREAM_START_SETTLE_MS} without a write since it came up, so that macOS's own
-	 * Device Name read is answered before the stream begins. Returns at once once that has happened,
-	 * which it usually has: the user rarely presses Stream within seconds of the handshake ending.
+	 * Device Name read is answered before the device is busy. Returns at once once that has happened,
+	 * which it usually has: the user rarely starts within seconds of the handshake ending.
 	 */
 	private void waitForMacOsNameRead() {
 		long waitMs;
@@ -277,7 +301,7 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 			}
 			waitMs = mStreamStartSettleMs - (System.nanoTime() - mLastWriteNanos) / 1000000L;
 		}
-		mUtil.consolePrintLn("BLE: holding the stream start to " + mDeviceName + " " + waitMs
+		mUtil.consolePrintLn("BLE: holding the start to " + mDeviceName + " " + waitMs
 				+ " ms, until macOS has read the device name (DEV-1622)");
 		sleep((int) Math.max(0, waitMs));
 		synchronized (mWriteLock) {
