@@ -49,6 +49,14 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	 * <p>
 	 * The driver starts its ACK timer (5 s when not streaming) before it writes, so this wait,
 	 * never longer than this value, leaves the ACK enough time.
+	 * <p>
+	 * The cases match shimmer-host-core's rule for the same fault: a Shimmer3R's start waits for
+	 * the quiet spell, nothing waits once the link has had one, a Shimmer3 never waits (its module
+	 * answers the read), and a start held when the link drops is never written. One difference is
+	 * deliberate: host-core holds the link's first command, whatever it is, because its protocol
+	 * layer knows when the handshake ends; this transport sees only bytes, so it holds the commands
+	 * that make the device busy instead. Any other command goes at once and restarts the quiet
+	 * count, so a later start still waits for a quiet spell, and the device is idle when macOS reads.
 	 */
 	static final int MACOS_STREAM_START_SETTLE_MS = 2500;
 	private static final boolean IS_MACOS = System.getProperty("os.name", "").toLowerCase().startsWith("mac");
@@ -60,6 +68,8 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	private final UtilShimmer mUtil = new UtilShimmer(getClass().getSimpleName(), true);
 
 	private BleCentral mCentral;
+	/** The profile the device's name selected, set by {@link #openPort()}. */
+	private volatile BleUartProfile mProfile;
 	private volatile long mHandle = 0;
 	private volatile boolean mIsOpened = false;
 	/** Set when the link drops while open; reads, writes and byte counts then fail. */
@@ -126,6 +136,7 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		clearBuffer();
 		mLinkLostReason = null;
 		try {
+			mProfile = profile;
 			mCentral = mCentralToUse!=null ? mCentralToUse : BleCentral.getDefault();
 			mHandle = mCentral.connect(mDeviceId, profile, CONNECT_TIMEOUT_MS, new LinkListener());
 			synchronized (mWriteLock) {
@@ -233,8 +244,14 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 		if (handle == 0 || mCentral == null) {
 			throw new SerialPortException(mDeviceName, "writeBytes()", "port not opened");
 		}
-		if (makesTheDeviceBusy(buffer)) {
+		if (mProfile == BleUartProfile.SHIMMER3R && makesTheDeviceBusy(buffer)) {
 			waitForMacOsNameRead();
+			// The link may have dropped, or the port closed, while the start was held: write nothing.
+			throwIfLinkLost("writeBytes()");
+			handle = mHandle;
+			if (handle == 0) {
+				throw new SerialPortException(mDeviceName, "writeBytes()", "port closed while the start was held");
+			}
 		}
 		try {
 			send(handle, buffer);
@@ -268,7 +285,7 @@ public class ByteCommunicationNativeBle implements ByteCommunication {
 	}
 
 	/**
-	 * On macOS (DEV-1622), holds a stream or logging start until the link has gone
+	 * On macOS (DEV-1622), holds a Shimmer3R's stream or logging start until the link has gone
 	 * {@link #MACOS_STREAM_START_SETTLE_MS} without a write since it came up, so that macOS's own
 	 * Device Name read is answered before the device is busy. Returns at once once that has happened,
 	 * which it usually has: the user rarely starts within seconds of the handshake ending.
