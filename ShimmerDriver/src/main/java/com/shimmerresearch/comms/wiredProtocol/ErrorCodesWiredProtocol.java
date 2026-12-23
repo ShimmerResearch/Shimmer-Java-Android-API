@@ -31,6 +31,7 @@ public class ErrorCodesWiredProtocol extends AbstractErrorCodes {
 	
 	public final static int SHIMMERUART_CMD_ERR_BT_FW_VERSION_INFO_GET = (ERROR_CODES_ID*1000) + 37;
 	public final static int SHIMMERUART_CMD_ERR_ENTER_BOOTLOADER_SET =  (ERROR_CODES_ID*1000) + 38;
+	public final static int SHIMMERUART_CMD_ERR_GPIO_EXTERNAL_GET =     (ERROR_CODES_ID*1000) + 39;
 
 	//SR7 (802.15.4 radio) related errors
 	public final static int SHIMMERUART_CMD_ERR_RADIO_802154_SET_SETTINGS = 			(ERROR_CODES_ID*1000) + 33;
@@ -78,6 +79,7 @@ public class ErrorCodesWiredProtocol extends AbstractErrorCodes {
 
     	aMap.put(SHIMMERUART_CMD_ERR_BT_FW_VERSION_INFO_GET, "Error reading BT FW version info");
     	aMap.put(SHIMMERUART_CMD_ERR_ENTER_BOOTLOADER_SET, "Error writing enter bootloader command");
+    	aMap.put(SHIMMERUART_CMD_ERR_GPIO_EXTERNAL_GET, "Error reading the dock GPIO (pin 10) level");
 
     	//SR7 (802.15.4 radio) related errors
     	aMap.put(SHIMMERUART_CMD_ERR_RADIO_802154_GET_SETTINGS, "Error reading 802.15.4 radio settings");

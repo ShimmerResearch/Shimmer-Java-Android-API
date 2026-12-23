@@ -52,6 +52,25 @@ public class CommsProtocolWiredShimmerViaDock extends AbstractCommsProtocolWired
 		return UtilShimmer.bytesToHexString(rxBuf);
 	}
 	
+	/** The level on pin 10 of the dock connector, the base's GPIO line, as the Shimmer reads it.
+	 * @return {@link #GPIO_EXTERNAL_LOW}, {@link #GPIO_EXTERNAL_HIGH} or {@link #GPIO_EXTERNAL_NOT_READ}
+	 * (the Shimmer's TTL capture is armed, or the board can't read the pin)
+	 * @throws DockException from firmware without the read, whose low-level error code is
+	 * {@link ErrorCodesWiredProtocol#SHIMMERUART_COMM_ERR_RESPONSE_BAD_CMD}
+	 */
+	public int readGpioExternal() throws DockException {
+		int errorCode = ErrorCodesWiredProtocol.SHIMMERUART_CMD_ERR_GPIO_EXTERNAL_GET;
+		byte[] rxBuf = processShimmerGetCommand(UartPacketDetails.UART_COMPONENT_AND_PROPERTY.MAIN_PROCESSOR.GPIO_EXTERNAL, errorCode);
+		if(rxBuf.length < 1) {
+			throw new DockException(mUniqueId, mComPort, errorCode, ErrorCodesWiredProtocol.SHIMMERUART_COMM_ERR_MESSAGE_CONTENTS);
+		}
+		return rxBuf[0] & 0xFF;
+	}
+
+	public static final int GPIO_EXTERNAL_LOW = 0;
+	public static final int GPIO_EXTERNAL_HIGH = 1;
+	public static final int GPIO_EXTERNAL_NOT_READ = 2;
+
 	/** Reads the battery charge status from the Shimmer UART
 	 * @return battery charge status of docked Shimmer
 	 * @see ShimmerBattStatusDetails
