@@ -535,8 +535,13 @@ public class ShimmerVerObject implements Serializable {
 		return isSupportedCalibDump(this);
 	}
 	
+	/** Whether the firmware keeps a calibration dump: every range of every sensor, in RAM and in
+	 * /Calibration/calib_XXXX on the SD card. When the Shimmer is undocked the firmware copies that file over
+	 * the calibration in its configuration bytes, so a host that writes those bytes over the dock has to write
+	 * the file too, or the old calibration comes back (DEV-1873). Every Shimmer3R LogAndStream has the dump. */
 	public static boolean isSupportedCalibDump(ShimmerVerObject shimmerVerObject) {
 		if(compareVersions(shimmerVerObject, HW_ID.SHIMMER_3, FW_ID.LOGANDSTREAM, 0, 6, 7)
+				|| compareVersions(shimmerVerObject, HW_ID.SHIMMER_3R, FW_ID.LOGANDSTREAM, 0, 0, 1)
 				|| compareVersions(shimmerVerObject, HW_ID.SHIMMER_3, FW_ID.SDLOG, 0, 12, 6)
 				|| compareVersions(shimmerVerObject, HW_ID.SHIMMER_3, FW_ID.STROKARE,ShimmerVerDetails.ANY_VERSION,ShimmerVerDetails.ANY_VERSION,ShimmerVerDetails.ANY_VERSION)
 				|| shimmerVerObject.isShimmerGen4()){
