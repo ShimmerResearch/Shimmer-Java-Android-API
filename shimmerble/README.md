@@ -48,6 +48,11 @@ Design rules that matter when changing it:
 - **Device IDs are opaque strings**: the MAC address on Windows, a CoreBluetooth UUID on macOS
   (macOS never exposes MAC addresses). Devices are matched by advertised name, which also picks
   the BLE service (`BleUartProfile`).
+- **Where the MAC address is needed and the scan does not give it, ask the unit.** A Shimmer3 or
+  Shimmer3R keeps its MAC address in its configuration bytes (InfoMem offset 224, 6 bytes).
+  `BleMacIdReader.readMacId()` connects, reads those 6 bytes (`8E 06 E0 00`, answered by
+  `FF 8D 06` and the address) and disconnects, in about 2 s. It writes nothing to the unit.
+  Consensys uses it on macOS to list a scanned unit under its MAC address (DEV-1853).
 - **Writes are split to fit the negotiated MTU** (MTU minus 3 bytes per write).
 
 ## Build
@@ -103,6 +108,9 @@ From Java, a `ShimmerPC` (or Consensys's `ShimmerPCMSS`) uses the library once i
 scan result: `setNativeBleDevice(result)` before `connect`, and `setNativeBleDevice(null)` to go
 back to the COM port. The device object, its protocol and its state are the same either way. In
 Consensys this is the BT | BLE switch on a Shimmer3R row of the Live Data tab (Windows, alpha).
+On macOS, Consensys connects its Live Data rows this way whenever the library loads, and through
+the gRPC server otherwise. The Live Data tab's Scan for Shimmers dialog adds units from a scan,
+so they need not be paired in macOS first (DEV-1853).
 Build the library for this machine first, with `./gradlew buildNative` in `ShimmerDriverPC`.
 
 ### macOS

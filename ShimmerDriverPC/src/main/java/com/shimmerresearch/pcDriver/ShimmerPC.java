@@ -105,6 +105,8 @@ public class ShimmerPC extends ShimmerBluetooth implements Serializable{
 	protected transient ByteCommunication mByteCommunication;
 	/** Set for a connection over native BLE instead of the COM port (DEV-1504); a scan result belongs to one session */
 	protected transient BleScanResult mNativeBleDevice = null;
+	/** True from a {@link #connect} call that starts a connection until its thread has opened the port, or failed to (DEV-1853) */
+	private transient volatile boolean mIsConnectUnderWay = false;
 	ObjectCluster objectClusterTemp = null;
 	
 //	double mLastSavedCalibratedTimeStamp = -1;
@@ -142,6 +144,14 @@ public class ShimmerPC extends ShimmerBluetooth implements Serializable{
 	/** @return the device {@link #connect} reaches over native BLE, or null when it uses the COM port */
 	public BleScanResult getNativeBleDevice() {
 		return mNativeBleDevice;
+	}
+
+	/**
+	 * @return true while a {@link #connect} call is opening the port, which {@link #isConnected()}
+	 *         does not yet show. A {@link #connect} call made meanwhile does nothing.
+	 */
+	public boolean isConnectUnderWay() {
+		return mIsConnectUnderWay;
 	}
 
 	/** The transport {@link #connect} opens: the COM port, or native BLE when a BLE device is set */
@@ -373,6 +383,14 @@ public class ShimmerPC extends ShimmerBluetooth implements Serializable{
 		
 		Thread thread = new Thread(){
 			public void run(){
+				try {
+					connectOnThisThread(address);
+				} finally {
+					mIsConnectUnderWay = false;
+				}
+			}
+			
+			private void connectOnThisThread(String address){
 				setBluetoothRadioState(BT_STATE.CONNECTING);
 				
 //				mMyBluetoothAddress = address;
@@ -441,7 +459,11 @@ public class ShimmerPC extends ShimmerBluetooth implements Serializable{
 	    
 	    thread.setName("ShimmerPC-"+getMacId()+"-"+mShimmerUserAssignedName);
 	    
-	    if (!isConnected()){
+	    // DEV-1853: not while an earlier call is still opening the port. A COM port refuses a second
+	    // open, but a BLE link does not: two calls at once gave the device two links and two IOThreads
+	    // reading the one transport, and neither connection initialised.
+	    if (!isConnected() && !mIsConnectUnderWay){
+	    	mIsConnectUnderWay = true;
 	    	thread.start();
 	    }
 	    
