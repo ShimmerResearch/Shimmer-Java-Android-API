@@ -76,4 +76,26 @@ public class API_00023_ShimmerVerObjectHardwareGateTest {
 		assertTrue(ShimmerDevice.isSupportedDerivedSensors(shimmer3r(1, 0, 0)));
 		assertFalse(ShimmerDevice.isSupportedDerivedSensors(shimmer3(0, 3, 16)));
 	}
+
+	/**
+	 * DEV-1873: isSupportedCalibDump named only the Shimmer3 and also relied on
+	 * the hardware not being checked. After DEV-1124 a Shimmer3R failed it, so
+	 * Consensys stopped reading and writing a docked Shimmer3R's calibration file
+	 * and the unit's old calibration came back when it was undocked.
+	 */
+	@Test
+	public void calibrationDumpGateCoversBothPlatforms() {
+		assertTrue("the first Shimmer3 LogAndStream with a dump", shimmer3(0, 6, 7).isSupportedCalibDump());
+		assertFalse(shimmer3(0, 6, 6).isSupportedCalibDump());
+		assertTrue(shimmer3(1, 1, 16).isSupportedCalibDump());
+		assertTrue(new ShimmerVerObject(HW_ID.SHIMMER_3, FW_ID.SDLOG, 0, 12, 6).isSupportedCalibDump());
+		assertFalse(new ShimmerVerObject(HW_ID.SHIMMER_3, FW_ID.SDLOG, 0, 12, 5).isSupportedCalibDump());
+		assertFalse(new ShimmerVerObject(HW_ID.SHIMMER_3, FW_ID.BTSTREAM, 0, 8, 1).isSupportedCalibDump());
+
+		// Every Shimmer3R LogAndStream has it, v0.00.002 included
+		assertTrue(shimmer3r(0, 0, 2).isSupportedCalibDump());
+		assertTrue(shimmer3r(1, 0, 5).isSupportedCalibDump());
+		assertTrue(shimmer3r(1, 1, 31).isSupportedCalibDump());
+		assertTrue(shimmer3r(1, 1, 32).isSupportedCalibDump());
+	}
 }
