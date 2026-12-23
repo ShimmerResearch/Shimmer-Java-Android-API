@@ -40,7 +40,8 @@ public class BluetoothModuleVersionDetails implements Serializable {
 		RN4678_VERSION_RESPONSE_V1_23_0("RN4678 V1.23 06/30/2021 (c)Microchip Technology Inc", "RN4678 V1.23 ", "RN4678 v1.23"),
 
 		// An IF820's label is made from its text (getUserFriendlyName), which
-		// adds a test build's name; these are its public releases' labels.
+		// adds a test build's name and never reads these; they are its public
+		// releases' labels.
 		VELA_IF820_V01_04_12_12("CYW20820 app=v01.04.12.12", "CYW20820 app=v01.04.12.12", "IF820 v1.4.12.12"),
 		VELA_IF820_V01_04_16_16("CYW20820 app=v01.04.16.16", "CYW20820 app=v01.04.16.16", "IF820 v1.4.16.16"),
 		VELA_IF820_V01_04_18_18("CYW20820 app=v01.04.18.18", "CYW20820 app=v01.04.18.18", "IF820 v1.4.18.18"),
@@ -86,8 +87,9 @@ public class BluetoothModuleVersionDetails implements Serializable {
 	 * {@code RN4678 v1.23}. An IF820 is labelled from its text whatever its
 	 * version, so a release this table doesn't list still reads as one. A text
 	 * no rule knows is shown as it came, on one line: its line breaks and runs
-	 * of spaces become one space, and NULs are dropped. Empty when the firmware
-	 * read nothing from its module.
+	 * of spaces become one space, and NULs are dropped. So is an IF820 line
+	 * whose version isn't four numbers ended by a comma, a space or the end of
+	 * the text. Empty when the firmware read nothing from its module.
 	 */
 	public String getUserFriendlyName() {
 		String if820Version = parseIf820Version(mBtModuleVersionReceived);
@@ -95,7 +97,10 @@ public class BluetoothModuleVersionDetails implements Serializable {
 			String build = parseIf820Build(mBtModuleVersionReceived);
 			return "IF820 v" + if820Version + (build == null ? "" : " " + build);
 		}
-		if (mBtModuleVersionParsed == BT_MODULE_VERSION.UNKNOWN) {
+		// An IF820's label comes only from the rule above. A line that rule
+		// can't read is shown as it came, as shimmer-host-core shows it, even
+		// when the table lists its version.
+		if (mBtModuleVersionParsed == BT_MODULE_VERSION.UNKNOWN || isBtModuleVersionVelaIf820()) {
 			return oneLine(mBtModuleVersionReceived);
 		} else {
 			return mBtModuleVersionParsed.btModuleVerStrUserFriendly;

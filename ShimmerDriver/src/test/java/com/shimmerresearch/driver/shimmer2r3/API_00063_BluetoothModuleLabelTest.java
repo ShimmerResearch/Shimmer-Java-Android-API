@@ -85,6 +85,36 @@ public class API_00063_BluetoothModuleLabelTest {
 	}
 
 	/**
+	 * An IF820 line whose version the rule can't read is shown as it came, as
+	 * any text no rule knows is and as shimmer-host-core shows it: its label is
+	 * never taken from the table instead. The firmware always follows the
+	 * version with ", stack=", so no unit sends these lines. The table still
+	 * knows the version, for every rule that asks.
+	 */
+	@Test
+	public void anIf820LineTheRuleCannotReadIsShownAsItCame() {
+		String[][] rows = {
+			{"CYW20820 app=v01.04.18.18\0\0\0\0", "CYW20820 app=v01.04.18.18"},
+			{"CYW20820 app=v01.04.18.18\r\n", "CYW20820 app=v01.04.18.18"},
+			{"CYW20820 app=v01.04.18.18.5, stack=0x00000233", "CYW20820 app=v01.04.18.18.5, stack=0x00000233"},
+			// As a version the table doesn't list always was
+			{"CYW20820 app=v01.04.19.19\0\0", "CYW20820 app=v01.04.19.19"},
+		};
+		for (String[] row : rows) {
+			assertEquals(row[0], row[1], parsed(row[0]).getUserFriendlyName());
+		}
+		assertTrue(parsed("CYW20820 app=v01.04.18.18\0\0\0\0").isBtModuleVersionVelaIf820());
+
+		// NULs or a line break after a whole line, or after a build's name, change nothing
+		String line = "CYW20820 app=v01.04.18.18, stack=0x00000233, protocol=0x0104, hardware=0x50";
+		assertEquals("IF820 v1.4.18.18", parsed(line + "\0\0\0\0").getUserFriendlyName());
+		assertEquals("IF820 v1.4.18.18 test_249", parsed(line + ", build=test_249\0\0\0").getUserFriendlyName());
+		assertEquals("IF820 v1.4.18.18 test_249", parsed(line + ", build=test_249\r\n").getUserFriendlyName());
+		// Only spaces and line breaks is a module not read, as only NULs is
+		assertEquals("", parsed("  \r\n ").getUserFriendlyName());
+	}
+
+	/**
 	 * The first row that matches wins: an RN42's 4.77 banner is not an RN41's,
 	 * though both begin "Ver 4.77".
 	 */
