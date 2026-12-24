@@ -11469,6 +11469,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		return isShimmer3RwithHighGAccelSupport(getShimmerVerObject(), getExpansionBoardDetails());
 	}
 	
+	/** Whether this Shimmer3R board carries the high-g accelerometer (ADXL371). Keep the list the same as
+	 * ShimBrd_isAdxl371Present() in the firmware (log-and-stream-common, Boards/shimmer_boards.c). On a
+	 * board that is missing here, the driver writes zeros over the sensor's calibration. */
 	public static boolean isShimmer3RwithHighGAccelSupport(ShimmerVerObject svo, ExpansionBoardDetails ebd) {
 				
 		if(svo==null || ebd==null){
@@ -11486,6 +11489,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 6 && expBrdRevSpecial == 0)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 0)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 1)
+				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 2)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 8 && expBrdRevSpecial == 0)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_EXG_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 0)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_EXG_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 1)
@@ -11500,6 +11504,9 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 		return isShimmer3RwithAltMagSupport(getShimmerVerObject(), getExpansionBoardDetails());
 	}
 	
+	/** Whether this Shimmer3R board carries the alternative magnetometer (LIS3MDL). Keep the list the same as
+	 * ShimBrd_isLis3mdlPresent() in the firmware (log-and-stream-common, Boards/shimmer_boards.c). On a
+	 * board that is missing here, the driver writes zeros over the sensor's calibration. */
 	public static boolean isShimmer3RwithAltMagSupport(ShimmerVerObject svo, ExpansionBoardDetails ebd) {
 		if(svo==null || ebd==null){
 			return false;
@@ -11515,6 +11522,7 @@ public abstract class ShimmerObject extends ShimmerDevice implements Serializabl
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 6 && expBrdRevSpecial == 0)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 0)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 1)
+				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 2)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED && expBrdRev == 8 && expBrdRevSpecial == 0)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_EXG_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 0)
 				|| (expBrdId==HW_ID_SR_CODES.EXP_BRD_EXG_UNIFIED && expBrdRev == 7 && expBrdRevSpecial == 1)
