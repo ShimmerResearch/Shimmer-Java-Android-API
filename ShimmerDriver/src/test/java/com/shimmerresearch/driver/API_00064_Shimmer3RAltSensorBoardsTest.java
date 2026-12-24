@@ -34,7 +34,7 @@ public class API_00064_Shimmer3RAltSensorBoardsTest {
 	private static final ShimmerVerObject S3R = new ShimmerVerObject(HW_ID.SHIMMER_3R, FW_ID.LOGANDSTREAM, 1, 1, 32);
 
 	/** The boards the firmware names by ID, revision and special revision, for both sensors: log-and-stream-common
-	 * Boards/shimmer_boards.c, ShimBrd_isAdxl371Present() and ShimBrd_isLis3mdlPresent(), at 2aa278a (v1.01.032).
+	 * Boards/shimmer_boards.c, ShimBrd_isAdxl371Present() and ShimBrd_isLis3mdlPresent(), at f53297a (v1.01.032).
 	 * The SR31 differs between the two sensors, see {@link #inFirmwareList}. */
 	private static final int[][] FIRMWARE_BOARDS = {
 			{HW_ID_SR_CODES.EXP_BRD_GSR_UNIFIED, 6, 0},
